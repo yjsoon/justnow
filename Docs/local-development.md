@@ -39,6 +39,18 @@ Tests are app-hosted: Xcode runs the built test host, but `AppDelegate` skips no
 
 Scale verification to the change. Use focused tests plus a build for local app changes; broaden coverage for capture, storage, privacy, or lifecycle changes. Inspect rendered affected states for visual work and check interactions for behavioral work. Diagnose failures, fix those caused by the change, and rerun without asking at each step. Report unavailable checks explicitly. Documentation-only work needs accuracy/link checks, not Xcode; cloud work does not require a local app installation.
 
+## Smoke-test the installed app in a disposable Mac VM
+
+Use a signed `/Applications/JustNow.app` in a **disposable, single-display macOS VM with no personal data or history**. This test drives the installed version, not the checkout. Start JustNow normally, grant Screen Recording through System Settings, relaunch if requested, and confirm the menu says **Capture: Active**. Allow Accessibility for the terminal running Swift. Use the default shortcuts, English UI and US keyboard layout. Close other windows and dismiss any onboarding or updater dialogs. Leave the VM unlocked and don't interact with it during the run.
+
+```bash
+swift Scripts/test-installed-rewind.swift --disposable-vm
+```
+
+The driver shows a random number, opens rewind with `⌘⌥J`, opens search with `/`, checks that an absent number has no matches and the displayed number has at least one, then dismisses search and rewind with Escape. Only after dismissal does it show a second number. Both phases must print `PASS` and the process must exit zero. A missing prerequisite or timed-out assertion fails the run; it does not skip it.
+
+The test does not read the history database, change permissions, or save screenshots. JustNow records the VM desktop normally. After a failure, dismiss any remaining overlay before retrying. Quit JustNow normally and discard the disposable VM when finished; don't clear a personal store. This is an opt-in local test, not part of the GitHub Actions hosted XCTest job. First-grant onboarding remains a manual check.
+
 ## Install a useful app change on a Mac
 
 Useful day-to-day app fixes and improvements should normally finish with installation and launch from `/Applications/JustNow.app`. Do not reinstall after every intermediate build or for docs/site-only work. A graceful restart of the running app is authorized for this purpose; announce it rather than repeatedly asking.
