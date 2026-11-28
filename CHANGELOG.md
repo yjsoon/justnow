@@ -4,6 +4,10 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Ask macOS for Screen Recording permission the first time JustNow launches without it, so JustNow is already in the Screen & System Audio Recording list and you only turn it on. macOS 27.3 moves privacy settings towards choosing the requesting app from a list, which makes dragging an app in less dependable. Later launches without permission still show JustNow's own steps.
+- Dock the Screen Recording guide beside System Settings instead of over the app list, so it no longer covers the + button. It now leads with turning JustNow on, and still offers JustNow to drag in.
+
 ## [1.5.7] - 2026-11-07
 
 ### Added

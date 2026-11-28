@@ -21,33 +21,43 @@ final class ScreenRecordingSettingsGuideTests: XCTestCase {
         )
     }
 
-    func testGuideSitsOverContentPaneNearBottomEdge() {
+    private let screen = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    private let size = CGSize(width: 260, height: 130)
+
+    func testGuideDocksOutsideTheRightEdgeBelowTheTitleBar() {
         let frame = ScreenRecordingSettingsGuideLayout.guideFrame(
-            size: CGSize(width: 440, height: 110),
+            size: size,
             settingsWindow: CGRect(x: 100, y: 450, width: 600, height: 400),
-            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+            visibleFrame: screen
         )
-        // Content pane spans x 300...700, so a 440-wide guide centres at x 280.
-        XCTAssertEqual(frame, CGRect(x: 280, y: 466, width: 440, height: 110))
+        // 8 pt right of x 700; top 52 pt below the window's top edge at y 850.
+        XCTAssertEqual(frame, CGRect(x: 708, y: 668, width: 260, height: 130))
     }
 
-    func testNarrowSettingsWindowUsesAThirdForTheSidebar() {
+    func testGuideDocksOutsideTheLeftEdgeWhenTheRightIsFull() {
         let frame = ScreenRecordingSettingsGuideLayout.guideFrame(
-            size: CGSize(width: 440, height: 110),
-            settingsWindow: CGRect(x: 100, y: 450, width: 300, height: 400),
-            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+            size: size,
+            settingsWindow: CGRect(x: 900, y: 450, width: 500, height: 400),
+            visibleFrame: screen
         )
-        // Sidebar is 100 wide (not 200), so content spans x 200...400 and the
-        // wider guide centres on it at x 80.
-        XCTAssertEqual(frame, CGRect(x: 80, y: 466, width: 440, height: 110))
+        XCTAssertEqual(frame, CGRect(x: 632, y: 668, width: 260, height: 130))
     }
 
-    func testGuideStaysOnScreenWhenSettingsHangsOffTheEdge() {
+    func testGuideFallsBackOverTheSidebarWhenNeitherSideFits() {
         let frame = ScreenRecordingSettingsGuideLayout.guideFrame(
-            size: CGSize(width: 440, height: 110),
-            settingsWindow: CGRect(x: 1200, y: -100, width: 600, height: 400),
-            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+            size: size,
+            settingsWindow: CGRect(x: 200, y: 450, width: 1100, height: 400),
+            visibleFrame: screen
         )
-        XCTAssertEqual(frame, CGRect(x: 992, y: 8, width: 440, height: 110))
+        XCTAssertEqual(frame, CGRect(x: 208, y: 668, width: 260, height: 130))
+    }
+
+    func testGuideStaysOnScreenWhenSettingsHangsOffTheTop() {
+        let frame = ScreenRecordingSettingsGuideLayout.guideFrame(
+            size: size,
+            settingsWindow: CGRect(x: 100, y: 600, width: 600, height: 400),
+            visibleFrame: screen
+        )
+        XCTAssertEqual(frame, CGRect(x: 708, y: 737, width: 260, height: 130))
     }
 }

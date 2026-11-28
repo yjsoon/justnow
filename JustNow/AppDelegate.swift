@@ -48,6 +48,8 @@ nonisolated enum RecentTimelineWindow: Double, CaseIterable, Identifiable {
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
+    private static let didRequestNativeScreenRecordingKey = "didRequestNativeScreenRecordingAccess"
+
     private var isRunningUnderXCTest: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
@@ -511,9 +513,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             replaceStartStatusWithBlockedStatus()
             return
         }
+        // Ask macOS once, on the first launch without permission, so JustNow is
+        // already in the Screen Recording list and the user only turns it on.
+        // macOS stays silent after a Deny, so later launches use JustNow's alert.
+        var didAskMacOS = false
         switch screenRecordingPermission.resolveLaunchState(
             hasPermission: hasPermission,
-            requestPermission: { false }
+            requestPermission: {
+                let defaults = UserDefaults.standard
+                guard !defaults.bool(forKey: Self.didRequestNativeScreenRecordingKey) else { return false }
+                defaults.set(true, forKey: Self.didRequestNativeScreenRecordingKey)
+                didAskMacOS = true
+                DiagnosticsLog.shared.log("Permission", "Requesting Screen Recording through the native prompt")
+                return CGRequestScreenCaptureAccess()
+            }
         ) {
         case .granted:
             // Launching into a locked screen (e.g. a remote reinstall) would fail
@@ -524,10 +537,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 return
             }
             await startCaptureForGrantedLaunchPermission()
+        case .requestedThisLaunch where didAskMacOS:
+            // Leave macOS's prompt alone; returning to JustNow without a grant
+            // resolves to JustNow's alert.
+            updateCaptureStatus("Awaiting Permission")
         case .requestedThisLaunch:
-            // Intro alert first — clicking "Open System Settings" shows the drag
+            // Intro alert first — clicking "Open System Settings" shows the
             // guide, so users who dismiss the alert aren't surprised by a floating
-            // panel appearing over System Settings out of nowhere.
+            // panel appearing next to System Settings out of nowhere.
             presentPermissionAlert(status: "Awaiting Permission")
         case .deniedPreviously:
             presentPermissionAlert(status: "No Permission")
@@ -1377,7 +1394,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         JustNow needs Screen Recording permission to keep a history of your screen. The history stays on this Mac.
         \(offersRelaunch ? "\nAlready turned on JustNow? Click Relaunch JustNow. The permission works only after JustNow opens again.\n" : "")
         1. Click Open System Settings.
-        2. In Privacy & Security → Screen & System Audio Recording, turn on JustNow. If JustNow is not in that list, drag it in from the panel JustNow shows below the list, or click +, choose Applications in the sidebar, then select JustNow.
+        2. In Privacy & Security → Screen & System Audio Recording, turn on JustNow. If JustNow is not in that list, click +, choose Applications in the sidebar, then select JustNow, or drag it in from the panel JustNow shows next to System Settings.
         3. When macOS asks, click Quit & Reopen. If it does not ask, open JustNow again and click Relaunch JustNow.
 
         Already turned on but still not recording? Select JustNow in that list, click − to remove it, then add it again.
