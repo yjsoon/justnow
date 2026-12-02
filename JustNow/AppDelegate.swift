@@ -538,9 +538,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             }
             await startCaptureForGrantedLaunchPermission()
         case .requestedThisLaunch where didAskMacOS:
+            // macOS shows nothing when it already holds a Deny, so fall back to
+            // JustNow's alert unless its prompt actually appears.
+            guard await Self.nativeScreenRecordingPromptAppeared() else {
+                guard !Task.isCancelled else { return }
+                DiagnosticsLog.shared.log("Permission", "Native Screen Recording prompt did not appear")
+                presentPermissionAlert(status: "Awaiting Permission")
+                return
+            }
+            guard !Task.isCancelled else { return }
             // Leave macOS's prompt alone; returning to JustNow without a grant
-            // resolves to JustNow's alert.
+            // resolves to JustNow's alert, and the menu offers Relaunch JustNow.
+            screenRecordingPermission.noteShowedNativePrompt()
             updateCaptureStatus("Awaiting Permission")
+            updatePermissionHelpMenuItem()
         case .requestedThisLaunch:
             // Intro alert first — clicking "Open System Settings" shows the
             // guide, so users who dismiss the alert aren't surprised by a floating
@@ -549,6 +560,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         case .deniedPreviously:
             presentPermissionAlert(status: "No Permission")
         }
+    }
+
+    /// Polls for macOS's Screen Recording prompt, which runs in its own
+    /// `universalAccessAuthWarn` process. Window owners are readable without
+    /// Screen Recording permission.
+    private static func nativeScreenRecordingPromptAppeared() async -> Bool {
+        for _ in 0..<10 {
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            if windows.contains(where: { $0[kCGWindowOwnerName as String] as? String == "universalAccessAuthWarn" }) {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return false
     }
 
     private func startCaptureForGrantedLaunchPermission(allowPermissionRetry: Bool = true) async {

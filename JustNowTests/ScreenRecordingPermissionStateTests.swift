@@ -53,6 +53,18 @@ final class ScreenRecordingPermissionStateTests: XCTestCase {
         )
     }
 
+    func testNativePromptWithoutDeactivationStillResolvesOnReturn() {
+        // A menu bar app may never become active before macOS's prompt sends
+        // the user to System Settings; returning must still offer guidance.
+        var state = ScreenRecordingPermissionState()
+        _ = state.resolveLaunchState(hasPermission: false) { false }
+
+        state.noteShowedNativePrompt()
+
+        XCTAssertTrue(state.mayHaveGrantedThisLaunch)
+        XCTAssertEqual(state.resolvePendingPrompt(hasPermission: false), .showPermissionAlert)
+    }
+
     func testReturningFromSettingsWithoutVisibleGrantOffersRelaunch() {
         // A live grant leaves preflight false in this process, so returning
         // from System Settings must offer a relaunch rather than rely on it.
