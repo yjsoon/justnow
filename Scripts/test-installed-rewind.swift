@@ -2,6 +2,7 @@
 // See Docs/local-development.md for permission and isolation prerequisites.
 import AppKit
 import Carbon.HIToolbox
+import Security
 
 struct SmokeFailure: Error, CustomStringConvertible {
     let description: String
@@ -44,9 +45,11 @@ func key(_ code: Int, _ flags: CGEventFlags = []) throws {
 func run() throws {
     var virtualized: Int32 = 0
     var size = MemoryLayout.size(ofValue: virtualized)
-    guard CommandLine.arguments.dropFirst() == ["--disposable-vm"],
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    guard arguments.first == "--disposable-vm",
+          arguments.count == 1 || (arguments.count == 3 && arguments[1] == "--expect-version"),
           sysctlbyname("kern.hv_vmm_present", &virtualized, &size, nil, 0) == 0, virtualized == 1 else {
-        throw SmokeFailure("Requires --disposable-vm on an isolated macOS VM with only synthetic content.")
+        throw SmokeFailure("Usage: --disposable-vm [--expect-version X.Y.Z] on an isolated macOS VM with only synthetic content.")
     }
     guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else {
         throw SmokeFailure("Grant Accessibility to the driver’s terminal in the disposable VM, then retry.")
@@ -54,6 +57,33 @@ func run() throws {
     let installed = NSRunningApplication.runningApplications(withBundleIdentifier: "sg.tk.JustNow")
     guard installed.count == 1, let app = installed.first, app.bundleURL?.path == "/Applications/JustNow.app" else {
         throw SmokeFailure("Start the signed /Applications/JustNow.app in the disposable VM first.")
+    }
+    // Read the installed bundle's signed identity, then require the running process to carry the
+    // same CDHash, so a bundle replaced without relaunching can't vouch for the old process.
+    var staticCode: SecStaticCode?
+    var signing: CFDictionary?
+    guard SecStaticCodeCreateWithPath(app.bundleURL! as CFURL, [], &staticCode) == errSecSuccess, let staticCode,
+          SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation),
+                                        &signing) == errSecSuccess,
+          let signing = signing as? [String: Any],
+          let info = signing[kSecCodeInfoPList as String] as? [String: Any],
+          let cdhash = signing[kSecCodeInfoUnique as String] as? Data else {
+        throw SmokeFailure("Could not read the installed JustNow code signature.")
+    }
+    let hex = cdhash.map { String(format: "%02x", $0) }.joined()
+    var code: SecCode?
+    var sameCode: SecRequirement?
+    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
+                                         [], &code) == errSecSuccess, let code,
+          SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, [], &sameCode) == errSecSuccess,
+          let sameCode, SecCodeCheckValidity(code, [], sameCode) == errSecSuccess else {
+        throw SmokeFailure("The running JustNow isn't the build in /Applications. Quit and relaunch it.")
+    }
+    let version = info["CFBundleShortVersionString"] as? String ?? "?"
+    let team = signing[kSecCodeInfoTeamIdentifier as String] as? String ?? "none (ad-hoc)"
+    print("Testing JustNow \(version) (\(info["CFBundleVersion"] as? String ?? "?")), team \(team), CDHash \(hex)")
+    if arguments.count == 3, version != arguments[2] {
+        throw SmokeFailure("Expected JustNow \(arguments[2]) but the running app is \(version).")
     }
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     func windows() throws -> [AXUIElement] {

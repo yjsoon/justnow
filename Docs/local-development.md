@@ -47,7 +47,7 @@ Use a signed `/Applications/JustNow.app` in a **disposable, single-display macOS
 swift Scripts/test-installed-rewind.swift --disposable-vm
 ```
 
-The driver shows a random number, opens rewind with `⌘⌥J`, opens search with `/`, checks that an absent number has no matches and the displayed number has at least one, then dismisses search and rewind with Escape. Only after dismissal does it show a second number. Both phases must print `PASS` and the process must exit zero. A missing prerequisite or timed-out assertion fails the run; it does not skip it.
+The driver shows a random number, opens rewind with `⌘⌥J`, opens search with `/`, checks that an absent number has no matches and the displayed number has at least one, then dismisses search and rewind with Escape. Only after dismissal does it show a second number. Before phase one it checks that the running app is the signed build in `/Applications` (relaunch it after replacing the bundle), then prints its version, build, Team ID and CDHash; quote that line with any result. Add `--expect-version X.Y.Z` to fail on a different version. Both phases must print `PASS` and the process must exit zero. A missing prerequisite or timed-out assertion fails the run; it does not skip it.
 
 The test does not read the history database, change permissions, or save screenshots. JustNow records the VM desktop normally. After a failure, dismiss any remaining overlay before retrying. Quit JustNow normally and discard the disposable VM when finished; don't clear a personal store. This is an opt-in local test, not part of the GitHub Actions hosted XCTest job. First-grant onboarding remains a manual check.
 
