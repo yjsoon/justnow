@@ -58,26 +58,32 @@ func run() throws {
     guard installed.count == 1, let app = installed.first, app.bundleURL?.path == "/Applications/JustNow.app" else {
         throw SmokeFailure("Start the signed /Applications/JustNow.app in the disposable VM first.")
     }
-    // Identify the running process's code, so a PASS names the exact build it exercised.
-    let info = Bundle(url: app.bundleURL!)?.infoDictionary ?? [:]
-    let version = info["CFBundleShortVersionString"] as? String ?? "?"
-    var code: SecCode?
+    // Read the installed bundle's signed identity, then require the running process to carry the
+    // same CDHash, so a bundle replaced without relaunching can't vouch for the old process.
     var staticCode: SecStaticCode?
     var signing: CFDictionary?
-    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
-                                         [], &code) == errSecSuccess, let code,
-          SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+    guard SecStaticCodeCreateWithPath(app.bundleURL! as CFURL, [], &staticCode) == errSecSuccess, let staticCode,
           SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation),
                                         &signing) == errSecSuccess,
           let signing = signing as? [String: Any],
+          let info = signing[kSecCodeInfoPList as String] as? [String: Any],
           let cdhash = signing[kSecCodeInfoUnique as String] as? Data else {
-        throw SmokeFailure("Could not read the running JustNow code signature.")
+        throw SmokeFailure("Could not read the installed JustNow code signature.")
     }
+    let hex = cdhash.map { String(format: "%02x", $0) }.joined()
+    var code: SecCode?
+    var sameCode: SecRequirement?
+    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
+                                         [], &code) == errSecSuccess, let code,
+          SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, [], &sameCode) == errSecSuccess,
+          let sameCode, SecCodeCheckValidity(code, [], sameCode) == errSecSuccess else {
+        throw SmokeFailure("The running JustNow isn't the build in /Applications. Quit and relaunch it.")
+    }
+    let version = info["CFBundleShortVersionString"] as? String ?? "?"
     let team = signing[kSecCodeInfoTeamIdentifier as String] as? String ?? "none (ad-hoc)"
-    print("Testing JustNow \(version) (\(info["CFBundleVersion"] as? String ?? "?")), team \(team), " +
-          "CDHash \(cdhash.map { String(format: "%02x", $0) }.joined())")
+    print("Testing JustNow \(version) (\(info["CFBundleVersion"] as? String ?? "?")), team \(team), CDHash \(hex)")
     if arguments.count == 3, version != arguments[2] {
-        throw SmokeFailure("Expected JustNow \(arguments[2]) but /Applications has \(version).")
+        throw SmokeFailure("Expected JustNow \(arguments[2]) but the running app is \(version).")
     }
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     func windows() throws -> [AXUIElement] {
