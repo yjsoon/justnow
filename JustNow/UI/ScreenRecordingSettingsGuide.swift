@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// A small hint that rides along the bottom of System Settings while the user
-/// grants Screen Recording. Its JustNow row can be dragged into the app list,
-/// which adds JustNow without the `+` file picker.
+/// A small hint docked beside System Settings while the user grants Screen
+/// Recording. It never covers the app list or its `+` button. Its JustNow row
+/// can also be dragged into the list where macOS still accepts drops.
 ///
 /// It only shows while System Settings is frontmost. It closes when the user
 /// explicitly comes back to JustNow (reopening it, its menu, or its alerts),
@@ -193,9 +193,9 @@ final class ScreenRecordingSettingsGuide {
 }
 
 enum ScreenRecordingSettingsGuideLayout {
-    /// System Settings' sidebar, which the guide should not cover.
-    static let sidebarWidth: CGFloat = 200
-    static let bottomInset: CGFloat = 16
+    static let gap: CGFloat = 8
+    /// Drops the guide below the title bar, level with the top of the list.
+    static let topInset: CGFloat = 52
     static let screenMargin: CGFloat = 8
 
     /// Converts a Quartz window rectangle (origin at the top left of the
@@ -209,13 +209,17 @@ enum ScreenRecordingSettingsGuideLayout {
         )
     }
 
-    /// Centres the guide over Settings' content pane, just above the window's
-    /// bottom edge, and keeps it fully on the window's screen.
+    /// Docks the guide outside Settings' right edge, else its left edge, so it
+    /// never covers the list or `+`. With no room on either side it sits over
+    /// the top of the sidebar. It always stays fully on the window's screen.
     static func guideFrame(size: CGSize, settingsWindow: CGRect, visibleFrame: CGRect) -> CGRect {
-        let contentMinX = settingsWindow.minX + min(sidebarWidth, settingsWindow.width / 3)
-        let preferredX = (contentMinX + settingsWindow.maxX - size.width) / 2
-        let preferredY = settingsWindow.minY + bottomInset
-        let x = min(max(preferredX, visibleFrame.minX + screenMargin), visibleFrame.maxX - size.width - screenMargin)
+        let minX = visibleFrame.minX + screenMargin
+        let maxX = visibleFrame.maxX - size.width - screenMargin
+        let rightX = settingsWindow.maxX + gap
+        let leftX = settingsWindow.minX - gap - size.width
+        let preferredX = rightX <= maxX ? rightX : leftX >= minX ? leftX : settingsWindow.minX + screenMargin
+        let preferredY = settingsWindow.maxY - topInset - size.height
+        let x = min(max(preferredX, minX), maxX)
         let y = min(max(preferredY, visibleFrame.minY + screenMargin), visibleFrame.maxY - size.height - screenMargin)
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
@@ -230,12 +234,12 @@ struct ScreenRecordingSettingsGuideView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 20))
+                Image(systemName: "switch.2")
+                    .font(.system(size: 18))
                     .foregroundStyle(Color.accentColor)
-                Text("Drag \(appName) into the list above to allow Screen Recording")
+                Text("Turn on \(appName) in the list to allow Screen Recording")
                     .font(.system(size: 13, weight: .medium))
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(action: onClose) {
@@ -247,6 +251,11 @@ struct ScreenRecordingSettingsGuideView: View {
                 .help("Hide this hint")
                 .accessibilityLabel("Hide this hint")
             }
+
+            Text("Not listed? Click + and choose \(appName) from Applications, or drag it in:")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 10) {
                 Image(nsImage: appIcon)
@@ -267,7 +276,7 @@ struct ScreenRecordingSettingsGuideView: View {
             .accessibilityHint("Drag into the Screen Recording list")
         }
         .padding(14)
-        .frame(width: 440)
+        .frame(width: 260)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.separator.opacity(0.5)))
     }

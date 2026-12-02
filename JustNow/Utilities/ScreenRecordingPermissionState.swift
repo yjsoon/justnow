@@ -43,6 +43,12 @@ struct ScreenRecordingPermissionState {
         return .requestedThisLaunch
     }
 
+    /// macOS's own prompt sends the user to System Settings even when JustNow
+    /// was never active, so it counts as leaving JustNow for setup.
+    mutating func noteShowedNativePrompt() {
+        noteApplicationDidResignActive()
+    }
+
     mutating func noteApplicationDidResignActive() {
         guard isAwaitingPromptResolution else { return }
         didDeactivateForPromptThisLaunch = true
