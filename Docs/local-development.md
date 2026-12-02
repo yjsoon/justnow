@@ -51,6 +51,46 @@ The driver shows a random number, opens rewind with `⌘⌥J`, opens search with
 
 The test does not read the history database, change permissions, or save screenshots. JustNow records the VM desktop normally. After a failure, dismiss any remaining overlay before retrying. Quit JustNow normally and discard the disposable VM when finished; don't clear a personal store. This is an opt-in local test, not part of the GitHub Actions hosted XCTest job. First-grant onboarding remains a manual check.
 
+### Unattended permissions on an Amp Mac satellite
+
+A satellite is a disposable VM with SIP disabled and passwordless sudo, but the `runner` password is unknown, so nobody can finish the System Settings grant above. Seed the permissions instead, after installing the build under test and before launching it:
+
+```bash
+./Scripts/seed-disposable-vm-permissions.sh --disposable-vm
+open /Applications/JustNow.app
+```
+
+JustNow then starts capturing on first launch with no prompt (`tccPreflight=true` and `Capture started` in `~/Library/Logs/JustNow/diagnostics.log`), and the smoke-test driver is trusted for Accessibility. The script refuses to run outside a VM, with SIP enabled, or while JustNow is running. It:
+
+- inserts allow rows into the system TCC database (`/Library/Application Support/com.apple.TCC/TCC.db`): Screen Recording for `sg.tk.JustNow`, bound to the installed build's designated requirement, and Accessibility plus event posting for `/opt/namespace/vmguest`, the process a satellite attributes agent commands to;
+- pre-approves macOS's "requesting to bypass the system private window picker" alert by dating JustNow's entry in `replayd`'s `ScreenCaptureApprovals.plist` far in the future, killing `replayd` around the edit so it cannot write its in-memory copy back;
+- turns off Sparkle's first-run update question (`SUEnableAutomaticChecks`).
+
+Run it again after replacing the app: an ad-hoc build's designated requirement is its code hash. Satellites have no signing identity, so install either the official download or an ad-hoc build:
+
+```bash
+xcodebuild build -project JustNow.xcodeproj -scheme JustNow \
+  -configuration Release -derivedDataPath build \
+  CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual \
+  DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER=""
+ditto build/Build/Products/Release/JustNow.app /Applications/JustNow.app
+```
+
+Image notes, checked on 2 December 2026:
+
+- `macos-27` (macOS 27.2) builds with its default Xcode 27.3.
+- `macos-26` (macOS 26.3.1) defaults to Xcode 26.1.1, which fails to compile JustNow. Set `DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer`.
+- `macos-15` has no Xcode 26 and cannot build JustNow.
+- With v1.5.7 on the `macos-26` and `macos-27` images, the driver stops at `Slash opened search but did not focus its field`. Permissions are not the cause: the rest of the run passes when ⌘F follows `/`.
+
+A satellite cannot check these:
+
+- **Grab text.** It depends on Vision's accurate recognition, which throws on the VM's paravirtual GPU. Fast recognition works, so search indexing is testable.
+- **More than one display.** A satellite has a single virtual display.
+- **Lock screen, logout, and admin password dialogs.** Without the `runner` password a locked or logged-out satellite is lost.
+- **First-grant onboarding and the native Screen Recording prompt.** Seeding skips them.
+- **Developer ID signing of a local build.**
+
 ## Install a useful app change on a Mac
 
 Useful day-to-day app fixes and improvements should normally finish with installation and launch from `/Applications/JustNow.app`. Do not reinstall after every intermediate build or for docs/site-only work. A graceful restart of the running app is authorized for this purpose; announce it rather than repeatedly asking.
@@ -93,6 +133,6 @@ The helper still calls `pkill`, replaces the app using `trash` and a copy, and a
 
 ## Screen Recording and TCC recovery
 
-Keep both `/Applications/JustNow.app` and its signing identity stable to reduce permission churn. Never launch a raw unsigned test build as a substitute for real capture validation. Do not weaken or reset TCC, change identity, or delete history to make capture tests pass.
+Keep both `/Applications/JustNow.app` and its signing identity stable to reduce permission churn. Never launch a raw unsigned test build as a substitute for real capture validation. Do not weaken or reset TCC, change identity, or delete history to make capture tests pass. The only exception is [seeding a disposable VM](#unattended-permissions-on-an-amp-mac-satellite); never run that script on a Mac that holds personal data.
 
 If capture fails after an evidenced signing change even though Screen Recording appears enabled, ask the user to remove only the JustNow entry in **System Settings → Privacy & Security → Screen Recording**, then relaunch and grant access again. This is conditional recovery, not routine installation cleanup. Preserve the app's first-launch flow: allow the native TCC prompt to resolve before showing additional app guidance. Persistent/transient capture recovery has other causes too; inspect non-content diagnostics before assuming a permission reset is needed.
