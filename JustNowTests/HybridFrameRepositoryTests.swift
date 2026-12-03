@@ -1163,19 +1163,6 @@ actor HybridDurableRepositoryProbe: HybridDurableRepository {
         try await base.referencedFrameIDs(among: frameIDs)
     }
 
-    func recordEncodedCapture(
-        _ frame: StoredFrame,
-        jpegData: Data,
-        forceNewSpan: Bool
-    ) async throws -> FrameRepositorySaveResult {
-        mutationCallCounts.recordEncodedCapture += 1
-        return try await base.recordEncodedCapture(
-            frame,
-            jpegData: jpegData,
-            forceNewSpan: forceNewSpan
-        )
-    }
-
     func loadFullImage(id: UUID) async throws -> CGImage {
         try await base.loadFullImage(id: id)
     }

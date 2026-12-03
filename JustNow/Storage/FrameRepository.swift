@@ -305,11 +305,6 @@ nonisolated protocol HybridDurableRepository: FrameRepository {
     func durableStorageSnapshot(
         logicalOverlay: [TimelineEntry]
     ) async -> DurableFrameStorageSnapshot
-    func recordEncodedCapture(
-        _ frame: StoredFrame,
-        jpegData: Data,
-        forceNewSpan: Bool
-    ) async throws -> FrameRepositorySaveResult
     func encodedPayload(id: UUID) async throws -> Data
     func exportEncodedPayload(_ data: Data, timestamp: Date) async throws -> URL
     func promoteVolatileEntry(
@@ -354,13 +349,6 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
         return .empty
     }
 
-    func recordEncodedCapture(
-        _ frame: StoredFrame,
-        jpegData: Data
-    ) async throws -> FrameRepositorySaveResult {
-        try await recordEncodedCapture(frame, jpegData: jpegData, forceNewSpan: false)
-    }
-
     func promoteVolatileEntry(
         _ entry: TimelineEntry,
         jpegData: Data
@@ -380,19 +368,11 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
         try await frameStore.referencedFrameIDs(among: frameIDs)
     }
 
-    /// Hybrid mode uses this narrowly scoped escape hatch after a volatile
-    /// capture. The disk store must then start a fresh durable span rather
-    /// than accidentally extending an older, no-longer-adjacent payload.
     func recordEncodedCapture(
         _ frame: StoredFrame,
-        jpegData: Data,
-        forceNewSpan: Bool
+        jpegData: Data
     ) async throws -> FrameRepositorySaveResult {
-        let result = try await frameStore.recordEncodedCapture(
-            frame: frame,
-            jpegData: jpegData,
-            forceNewSpan: forceNewSpan
-        )
+        let result = try await frameStore.recordEncodedCapture(frame: frame, jpegData: jpegData)
         switch result.mutation {
         case .inserted(let entry):
             return FrameRepositorySaveResult(
