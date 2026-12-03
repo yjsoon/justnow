@@ -765,6 +765,53 @@ final class OverlayTimelineTests: XCTestCase {
         XCTAssertEqual(viewModel.searchResults.map(\.span.id), [recent.span.id])
     }
 
+    /// Typing runs index-backed queries on every keystroke, and the last
+    /// keystroke's results are what remain. Queries that scan every row's
+    /// text still wait for typing to pause.
+    func testTypedSearchRunsIndexQueriesPerKeystrokeAndDebouncesTextScans() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let needle = makeEntry(start: now.addingTimeInterval(-30), end: now.addingTimeInterval(-20))
+        let nest = makeEntry(start: now.addingTimeInterval(-15), end: now.addingTimeInterval(-10))
+        let image = try XCTUnwrap(TestImageFactory.makeSolidImage(width: 8, height: 8, level: 93))
+        let buffer = try await makeBuffer(
+            repository: OverlayTimelineRepositoryProbe(entries: [needle, nest], image: image)
+        )
+        await buffer.textCache.setText("needle café", for: needle.frame.id, timestamp: now.addingTimeInterval(-20))
+        await buffer.textCache.setText("nest", for: nest.frame.id, timestamp: now.addingTimeInterval(-10))
+        let viewModel = makeViewModel(entries: [needle, nest], buffer: buffer, referenceDate: now)
+        viewModel.isSearching = true
+
+        for prefix in ["n", "ne", "nee", "needle"] {
+            viewModel.searchQuery = prefix
+            viewModel.performSearch()
+            XCTAssertFalse(viewModel.isSearchPending, "Index-backed queries must not wait for a debounce")
+            XCTAssertEqual(
+                viewModel.displayedEntries.map(\.span.id), [needle.span.id, nest.span.id],
+                "The timeline stays on screen until the first query resolves"
+            )
+        }
+        try await waitUntil { !viewModel.isSearchLoading }
+        let typedResults = viewModel.searchResults.map(\.span.id)
+        XCTAssertEqual(typedResults, [needle.span.id], "A superseded keystroke must not publish its results")
+        viewModel.performSearch(immediately: true)
+        try await waitUntil { !viewModel.isSearchLoading }
+        XCTAssertEqual(viewModel.searchResults.map(\.span.id), typedResults)
+
+        let scansBefore = await buffer.textCache.substringSearchCountForTesting()
+        viewModel.searchQuery = "café"
+        let typedAt = ContinuousClock.now
+        viewModel.performSearch()
+        XCTAssertTrue(viewModel.isSearchPending)
+        try await Task.sleep(for: .milliseconds(60))
+        let scansDuringDebounce = await buffer.textCache.substringSearchCountForTesting()
+        // A loaded machine can oversleep past the debounce; only judge in time.
+        if ContinuousClock.now - typedAt < .milliseconds(200) {
+            XCTAssertEqual(scansDuringDebounce, scansBefore, "Text scans must wait for typing to pause")
+        }
+        try await waitUntil { !viewModel.isSearchLoading }
+        XCTAssertEqual(viewModel.searchResults.map(\.span.id), [needle.span.id])
+    }
+
     /// Search must filter the immutable leased snapshot after collecting all
     /// matching IDs. More than the former 10,000-row global cap from another
     /// display cannot hide the selected display's matching timeline spans.

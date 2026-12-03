@@ -4,6 +4,9 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Update search results as you type instead of after a pause, so most searches show results in a few hundredths of a second. Searches with accented or non-Latin letters still wait for a pause in typing.
+
 ## [1.5.8] - 2026-12-03
 
 ### Changed

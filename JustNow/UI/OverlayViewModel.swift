@@ -258,7 +258,12 @@ class OverlayViewModel {
         let scope: SearchTimeScope
     }
 
+    /// Only queries that scan every cached frame's text wait for typing to
+    /// pause; index-backed queries run on each keystroke.
     private static let searchDebounceDelay: Duration = .milliseconds(220)
+    /// Results usually arrive well within this, so a quick query never
+    /// flashes a loading state between keystrokes.
+    private static let searchLoadingIndicatorDelay: Duration = .milliseconds(150)
     private static let fullImagePrefetchRadius = 3
 
     private(set) var selectedTimestamp: Date
@@ -295,6 +300,15 @@ class OverlayViewModel {
     var isSearchInProgress = false
     var searchIndexStatus: SearchIndexStatus = .empty
     private var searchDebounceTask: Task<Void, Never>?
+    private var searchLoadingIndicatorTask: Task<Void, Never>?
+    /// The current request has been loading longer than the indicator delay.
+    private var isSearchLoadingIndicatorDue = false
+    /// The last resolved request found nothing, so "No matches" stays up
+    /// while the next keystroke's query is still quick.
+    private var lastResolvedSearchWasEmpty = false
+    /// Until the query typed since the field was empty first resolves, the
+    /// timeline stays on screen instead of an empty result set.
+    private var hasResolvedSearchSinceQueryStarted = false
     private var searchTask: Task<Void, Never>?
     private var imagePrefetchTask: Task<Void, Never>?
     private var resolvedSearchRequest: SearchRequest?
@@ -328,16 +342,20 @@ class OverlayViewModel {
         isSearchPending || isSearchInProgress
     }
 
+    var isSearchLoadingIndicatorVisible: Bool {
+        isSearchLoading && isSearchLoadingIndicatorDue
+    }
+
     var shouldShowSearchingState: Bool {
-        isSearching && hasSearchQuery && isSearchLoading
+        isSearching && hasSearchQuery && isSearchLoadingIndicatorVisible
     }
 
     var shouldShowNoSearchResults: Bool {
-        isSearching
-            && hasSearchQuery
-            && !isSearchLoading
-            && resolvedSearchRequest == currentSearchRequest
-            && searchResults.isEmpty
+        guard isSearching, hasSearchQuery, searchResults.isEmpty else { return false }
+        if isSearchLoading {
+            return !isSearchLoadingIndicatorDue && lastResolvedSearchWasEmpty
+        }
+        return resolvedSearchRequest == currentSearchRequest
     }
 
     var shouldShowSearchFailure: Bool {
@@ -378,7 +396,12 @@ class OverlayViewModel {
     }
 
     var displayedEntries: [TimelineEntry] {
-        isSearching && hasSearchQuery ? searchResults : timelineEntries
+        isShowingSearchResults ? searchResults : timelineEntries
+    }
+
+    private var isShowingSearchResults: Bool {
+        guard isSearching, hasSearchQuery else { return false }
+        return hasResolvedSearchSinceQueryStarted || isSearchLoadingIndicatorVisible || !isSearchLoading
     }
 
     var displayedFrameCount: Int {
@@ -497,6 +520,9 @@ class OverlayViewModel {
     func clearSearch() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
+        cancelSearchLoadingIndicator()
+        lastResolvedSearchWasEmpty = false
+        hasResolvedSearchSinceQueryStarted = false
         searchTask?.cancel()
         searchTask = nil
         imagePrefetchTask?.cancel()
@@ -542,7 +568,11 @@ class OverlayViewModel {
         searchTask?.cancel()
         searchTask = nil
 
+        cancelSearchLoadingIndicator()
+
         guard let request = currentSearchRequest else {
+            lastResolvedSearchWasEmpty = false
+            hasResolvedSearchSinceQueryStarted = false
             searchResults = []
             isSearchPending = false
             isSearchInProgress = false
@@ -554,8 +584,13 @@ class OverlayViewModel {
 
         resolvedSearchRequest = nil
         failedSearchRequest = nil
+        searchLoadingIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.searchLoadingIndicatorDelay)
+            guard !Task.isCancelled else { return }
+            self?.isSearchLoadingIndicatorDue = true
+        }
 
-        if immediately {
+        if immediately || !TextCache.requiresTextScan(request.query) {
             beginSearch(for: request)
             return
         }
@@ -959,6 +994,13 @@ class OverlayViewModel {
         return SearchRequest(query: normalisedSearchQuery, scope: searchTimeScope)
     }
 
+    /// Also called once a search resolves, so no indicator task outlives it.
+    private func cancelSearchLoadingIndicator() {
+        searchLoadingIndicatorTask?.cancel()
+        searchLoadingIndicatorTask = nil
+        isSearchLoadingIndicatorDue = false
+    }
+
     private func resumeDebouncedSearch(for request: SearchRequest) {
         guard isSearching else { return }
         guard currentSearchRequest == request else { return }
@@ -1006,7 +1048,10 @@ class OverlayViewModel {
                     searchResults = []
                     isSearchInProgress = false
                     resolvedSearchRequest = nil
+                    lastResolvedSearchWasEmpty = false
+                    hasResolvedSearchSinceQueryStarted = true
                     failedSearchRequest = request
+                    cancelSearchLoadingIndicator()
                     frameBuffer.logSearchDiagnostics(
                         "outcome=failed scope=\(searchScopeLabel) activeDisplay=\(hasActiveDisplay) cacheMs=\(cacheMilliseconds) sqliteCode=\(sqliteCode)"
                     )
@@ -1058,6 +1103,9 @@ class OverlayViewModel {
                     searchResults = finalResults
                     isSearchInProgress = false
                     resolvedSearchRequest = request
+                    lastResolvedSearchWasEmpty = finalResults.isEmpty
+                    hasResolvedSearchSinceQueryStarted = true
+                    cancelSearchLoadingIndicator()
                     frameBuffer.logSearchDiagnostics(
                         "outcome=ok scope=\(searchScopeLabel) activeDisplay=\(hasActiveDisplay) indexHits=\(indexHitCount) leasedMatches=\(leasedMatchCount) filteredMatches=\(finalResults.count) unleasedHits=\(unleasedHits) timeDropped=\(timeDropCount) displayDropped=\(displayDropCount) cacheMs=\(cacheMilliseconds) filterMs=\(filterMilliseconds)"
                     )
