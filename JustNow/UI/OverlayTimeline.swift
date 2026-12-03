@@ -74,6 +74,9 @@ struct TimelineSlider: View {
                 onDecrement: viewModel.moveLeft
             )
             .focusable()
+            // The thumb already shows the position, and the overlay's key
+            // monitor handles navigation, so focus needs no ring here.
+            .focusEffectDisabled()
             .focused(focus, equals: .timeline)
             .frame(height: timelineMarkers.isEmpty ? 32 : 54)
             .padding(.horizontal, 8)
