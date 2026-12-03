@@ -235,7 +235,6 @@ class FrameBuffer {
     private let repositoryReconciliationGate = CaptureReconciliationGate()
     private var activeClearOperationCount = 0
     private var clearWaiters: [(id: UUID, continuation: CheckedContinuation<ClearWaitResult, Never>)] = []
-    private let searchTelemetry = SearchTelemetry.shared
 
     // Pause pruning while overlay is open to prevent "Frame removed" issues
     var isPruningPaused: Bool = false
@@ -1645,7 +1644,6 @@ class FrameBuffer {
         guard ocrFrameQueue.enqueue(frame) else { return }
 
         applyOCRQueuePolicy(policy)
-        recordQueueDepthTelemetry()
         startBackgroundOCRIndexingIfNeeded()
     }
 
@@ -1670,7 +1668,6 @@ class FrameBuffer {
 
         ocrFrameQueue.enqueue(contentsOf: eligibleFrames.sorted { $0.timestamp < $1.timestamp })
         applyOCRQueuePolicy(policy)
-        recordQueueDepthTelemetry()
     }
 
     private func startBackgroundOCRIndexingIfNeeded() {
@@ -1690,7 +1687,6 @@ class FrameBuffer {
 
         guard clearQueue else { return }
         ocrFrameQueue.clear()
-        recordQueueDepthTelemetry()
     }
 
     private func removeQueuedOCRFrames(ids: Set<UUID>) {
@@ -1698,7 +1694,6 @@ class FrameBuffer {
         guard !ocrFrameQueue.isEmpty else { return }
 
         ocrFrameQueue.remove(ids: ids)
-        recordQueueDepthTelemetry()
     }
 
     private func shouldContinueOCR(for frame: StoredFrame) -> Bool {
@@ -1733,9 +1728,7 @@ class FrameBuffer {
             guard ocrIndexingPolicy.isEnabled else { return }
             let policy = ocrIndexingPolicy
             applyOCRQueuePolicy(policy)
-            recordQueueDepthTelemetry()
             let dequeuedFrames = ocrFrameQueue.dequeue(limit: policy.concurrentJobs)
-            recordQueueDepthTelemetry()
             guard !dequeuedFrames.isEmpty else { return }
 
             let framesToIndex = dequeuedFrames.filter(shouldContinueOCR(for:))
@@ -1747,14 +1740,7 @@ class FrameBuffer {
                     ocrIndexingFramesByTask[taskGeneration] = 0
                     return
                 }
-                guard await cacheOCRTextIfCurrent(indexedFrame.text, for: indexedFrame.frame) else {
-                    continue
-                }
-
-                await searchTelemetry.recordBackgroundOCR(
-                    duration: indexedFrame.duration,
-                    indexLag: indexedFrame.indexLag
-                )
+                _ = await cacheOCRTextIfCurrent(indexedFrame.text, for: indexedFrame.frame)
             }
             ocrIndexingFramesByTask[taskGeneration] = 0
 
@@ -1762,15 +1748,6 @@ class FrameBuffer {
             if sleepDuration > 0 {
                 try? await Task.sleep(for: .seconds(sleepDuration))
             }
-        }
-    }
-
-    private func recordQueueDepthTelemetry() {
-        let depth = ocrFrameQueue.count
-        let capacity = ocrIndexingPolicy.maxQueueDepth
-
-        Task(priority: .utility) {
-            await SearchTelemetry.shared.recordQueueDepth(depth: depth, capacity: capacity)
         }
     }
 

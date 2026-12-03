@@ -54,7 +54,6 @@ You can adjust:
 - where saved screenshots go (folder, clipboard, or both) and a custom save folder
 - play a copied-text sound after OCR succeeds
 - play a system shutter sound on screenshot save
-- show a text-grab debug preview of the OCR crop
 - automatic power saving behaviour
 - launch on startup
 - hide the menu bar item

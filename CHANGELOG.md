@@ -5,6 +5,7 @@ All notable changes to JustNow will be documented in this file.
 ## [Unreleased]
 
 ### Removed
+- Remove the Search Diagnostics statistics from Settings → Capture and the text-grab debug preview from Settings → Rewind. Both were developer aids; search and text grab work as before.
 - Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.
 
 ## [1.5.8] - 2026-12-03

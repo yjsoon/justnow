@@ -13,7 +13,6 @@ enum AppStorageKey {
     nonisolated static let overlayDismissModifiers = "overlayDismissModifiers"
     nonisolated static let textGrabSoundEnabled = "textGrabSoundEnabled"
     nonisolated static let saveScreenshotSoundEnabled = "saveScreenshotSoundEnabled"
-    nonisolated static let textGrabDebugPreviewEnabled = "textGrabDebugPreviewEnabled"
     nonisolated static let rewindDragAction = "rewindDragAction"
     nonisolated static let timelineScrollDirection = "timelineScrollDirection"
     nonisolated static let showMenuBarIcon = "showMenuBarIcon"
@@ -175,7 +174,6 @@ enum AppStorageDefault {
     nonisolated static let overlayDismissModifiers = 0
     nonisolated static let textGrabSoundEnabled = true
     nonisolated static let saveScreenshotSoundEnabled = true
-    nonisolated static let textGrabDebugPreviewEnabled = false
     nonisolated static let rewindDragAction = RewindDragAction.saveText.rawValue
     nonisolated static let timelineScrollDirection = TimelineScrollDirection.upToRewind.rawValue
     nonisolated static let showMenuBarIcon = true

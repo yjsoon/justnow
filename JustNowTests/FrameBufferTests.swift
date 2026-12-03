@@ -483,7 +483,7 @@ final class FrameBufferTests: XCTestCase {
                 hasCachedText: { _ in false },
                 indexFrame: { frame in
                     await gate.waitForRelease()
-                    return OCRIndexedFrame(frame: frame, text: "indexed", duration: 0, indexLag: 0)
+                    return OCRIndexedFrame(frame: frame, text: "indexed")
                 }
             )
         )
