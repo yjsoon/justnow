@@ -35,6 +35,7 @@ jobs:
             -project JustNow.xcodeproj \
             -scheme JustNow \
             -destination 'platform=macOS' \
+            -derivedDataPath DerivedData \
             -resultBundlePath TestResults.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -52,4 +53,44 @@ jobs:
           grep -E "Test case '.*' (passed|failed)|Test Suite .* (passed|failed)" xcodebuild.log | tail -120 || true
           echo "=== Failure details ==="
           grep -B 1 -A 4 "failed - \|error: -\[" xcodebuild.log | head -200 || true
+        shell: bash
+
+      # tar keeps the app bundle's symlinks and executable bits, which artifacts drop.
+      - name: Package app for macOS 15
+        run: tar -czf macos15-app.tgz -C DerivedData/Build/Products/Debug JustNow.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos15-app
+          path: macos15-app.tgz
+          retention-days: 1
+
+  # Launches the macOS 26 SDK build on the oldest supported macOS. A newer SDK
+  # symbol that is not weak-linked makes dyld abort the app at launch.
+  # Xcode 26.3, the newest Xcode on macos-15, cannot compile the asset catalog there
+  # and its test runner crashes the hosted tests, so this launches the build directly.
+  launch-macos-15:
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos15-app
+
+      - name: Launch JustNow on macOS 15
+        run: |
+          sw_vers
+          tar -xzf macos15-app.tgz
+          JustNow.app/Contents/MacOS/JustNow > launch.log 2>&1 &
+          pid=$!
+          sleep 15
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" || echo "JustNow exited with status $?"
+            cat launch.log
+            echo "::error::JustNow did not stay running on macOS 15."
+            exit 1
+          fi
+          kill "$pid"
+          echo "JustNow was still running after 15 seconds."
         shell: bash
