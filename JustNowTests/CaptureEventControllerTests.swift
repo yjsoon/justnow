@@ -3,50 +3,14 @@ import XCTest
 
 @MainActor
 final class CaptureEventControllerTests: XCTestCase {
-    func testHandleSessionResignActiveCancelsPendingStartAndSchedulesStop() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: true,
-                isOverlayVisible: false
-            )
-        )
-        let controller = recorder.makeController()
-
-        controller.handleSessionResignActive()
-
-        XCTAssertEqual(
-            recorder.events,
-            [
-                "cancelPendingStart",
-                "stop:Session Inactive"
-            ]
-        )
-    }
-
     func testHandleSessionBecomeActiveSchedulesResumeAfterPriorPause() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(isCapturing: true))
         let controller = recorder.makeController()
 
         controller.handleSessionResignActive()
+        XCTAssertEqual(recorder.events, ["cancelPendingStart", "stop:Session Inactive"])
         recorder.clearEvents()
-        recorder.context = CaptureEventContext(
-            hasCaptureManager: true,
-            isCapturing: false,
-            isSetupCaptureInProgress: false,
-            hasPendingStart: false,
-            isOverlayVisible: false
-        )
+        recorder.context = makeContext()
 
         controller.handleSessionBecomeActive()
 
@@ -57,88 +21,46 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testSessionResignStopsDeferredCoordinatorRecovery() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: true,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(hasPendingStart: true))
         let controller = recorder.makeController()
 
         controller.handleSessionResignActive()
 
-        XCTAssertEqual(
-            recorder.events,
-            ["cancelPendingStart", "stop:Session Inactive"]
-        )
+        XCTAssertEqual(recorder.events, ["cancelPendingStart", "stop:Session Inactive"])
     }
 
-    func testOverlayPauseStopsDeferredCoordinatorRecovery() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: true,
-                isOverlayVisible: true
-            )
-        )
-        let controller = recorder.makeController()
-
-        controller.handleOverlayVisibilityChanged(isVisible: true)
-
-        XCTAssertEqual(
-            recorder.events,
-            ["cancelPendingStart", "stop:Paused (Overlay)"]
-        )
-    }
-
-    func testOverlayPauseStopsLaunchSetupRecovery() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
+    func testOverlayPauseStopsDeferredCoordinatorAndLaunchSetupRecovery() {
+        let contexts = [
+            makeContext(hasPendingStart: true, isOverlayVisible: true),
+            makeContext(
                 hasCaptureManager: false,
-                isCapturing: false,
                 isSetupCaptureInProgress: true,
-                hasPendingStart: false,
                 isOverlayVisible: true
             )
-        )
-        let controller = recorder.makeController()
+        ]
+        for context in contexts {
+            let recorder = CaptureEventControllerRecorder(context: context)
+            let controller = recorder.makeController()
 
-        controller.handleOverlayVisibilityChanged(isVisible: true)
+            controller.handleOverlayVisibilityChanged(isVisible: true)
 
-        XCTAssertEqual(
-            recorder.events,
-            ["cancelPendingStart", "stop:Paused (Overlay)"]
-        )
+            XCTAssertEqual(
+                recorder.events,
+                ["cancelPendingStart", "stop:Paused (Overlay)"],
+                "\(context)"
+            )
+        }
     }
 
     func testCorrectiveStopReasonPreservesOverlayAndSessionBlockers() {
         let overlayRecorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: true
-            )
+            context: makeContext(isCapturing: true, isOverlayVisible: true)
         )
         let overlayController = overlayRecorder.makeController()
         overlayController.handleOverlayVisibilityChanged(isVisible: true)
         XCTAssertEqual(overlayController.blockedSessionEndReason(), .overlay)
 
-        let sessionRecorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let sessionRecorder = CaptureEventControllerRecorder(context: makeContext(isCapturing: true))
         let sessionController = sessionRecorder.makeController()
         sessionController.handleSessionResignActive()
         XCTAssertEqual(sessionController.blockedSessionEndReason(), .sessionInactive)
@@ -146,13 +68,7 @@ final class CaptureEventControllerTests: XCTestCase {
 
     func testWakePreservesResumeIntentWhileLaunchSetupIsInProgress() {
         let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: false,
-                isCapturing: false,
-                isSetupCaptureInProgress: true,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
+            context: makeContext(hasCaptureManager: false, isSetupCaptureInProgress: true)
         )
         let controller = recorder.makeController()
 
@@ -163,15 +79,7 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testToggleCapturePauseWithoutCaptureManagerUpdatesPauseMenuAndStatus() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: false,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(hasCaptureManager: false))
         let controller = recorder.makeController()
 
         controller.toggleCapturePause()
@@ -188,54 +96,18 @@ final class CaptureEventControllerTests: XCTestCase {
         )
     }
 
-    func testHandleScreenLockCancelsPendingStartAndSchedulesStop() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: true,
-                isOverlayVisible: false
-            )
-        )
-        let controller = recorder.makeController()
-
-        controller.handleScreenLock()
-
-        XCTAssertEqual(
-            recorder.events,
-            [
-                "cancelPendingStart",
-                "stop:Screen Locked"
-            ]
-        )
-    }
-
     func testScreenLockBlocksStartUntilUnlock() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(isCapturing: true))
         let controller = recorder.makeController()
 
         controller.handleScreenLock()
+        XCTAssertEqual(recorder.events, ["cancelPendingStart", "stop:Screen Locked"])
         XCTAssertFalse(controller.canStartCapture())
         XCTAssertEqual(controller.blockedStatus(), "Screen Locked")
         XCTAssertEqual(controller.blockedSessionEndReason(), .screenLock)
 
         recorder.clearEvents()
-        recorder.context = CaptureEventContext(
-            hasCaptureManager: true,
-            isCapturing: false,
-            isSetupCaptureInProgress: false,
-            hasPendingStart: false,
-            isOverlayVisible: false
-        )
+        recorder.context = makeContext()
         controller.handleWake()
         XCTAssertFalse(controller.canStartCapture())
         XCTAssertEqual(controller.blockedStatus(), "Screen Locked")
@@ -248,25 +120,11 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testLockThenOverlayResumesWhenOverlayCloses() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(isCapturing: true))
         let controller = recorder.makeController()
 
         controller.handleScreenLock()
-        recorder.context = CaptureEventContext(
-            hasCaptureManager: true,
-            isCapturing: false,
-            isSetupCaptureInProgress: false,
-            hasPendingStart: false,
-            isOverlayVisible: true
-        )
+        recorder.context = makeContext(isOverlayVisible: true)
         controller.handleOverlayVisibilityChanged(isVisible: true)
 
         recorder.clearEvents()
@@ -275,13 +133,7 @@ final class CaptureEventControllerTests: XCTestCase {
         XCTAssertEqual(controller.blockedStatus(), "Paused (Overlay)")
 
         recorder.clearEvents()
-        recorder.context = CaptureEventContext(
-            hasCaptureManager: true,
-            isCapturing: false,
-            isSetupCaptureInProgress: false,
-            hasPendingStart: false,
-            isOverlayVisible: false
-        )
+        recorder.context = makeContext()
         controller.handleOverlayVisibilityChanged(isVisible: false)
 
         XCTAssertEqual(recorder.events, ["start:Resuming..."])
@@ -292,25 +144,11 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testLockThenSessionResignResumesWhenSessionBecomesActive() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: true,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext(isCapturing: true))
         let controller = recorder.makeController()
 
         controller.handleScreenLock()
-        recorder.context = CaptureEventContext(
-            hasCaptureManager: true,
-            isCapturing: false,
-            isSetupCaptureInProgress: false,
-            hasPendingStart: false,
-            isOverlayVisible: false
-        )
+        recorder.context = makeContext()
         controller.handleSessionResignActive()
 
         recorder.clearEvents()
@@ -329,15 +167,7 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testRetryResumeUntilUnlockedKeepsLockedStatus() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext())
         let controller = recorder.makeController()
 
         controller.retryResumeUntilUnlocked()
@@ -347,26 +177,12 @@ final class CaptureEventControllerTests: XCTestCase {
         XCTAssertEqual(recorder.startRequests[0].status, "Screen Locked")
         XCTAssertEqual(recorder.startRequests[0].initialDelay, .seconds(2))
         XCTAssertEqual(recorder.startRequests[0].retry?.delay, .seconds(3))
-        XCTAssertEqual(
-            recorder.startRequests[0].attempt.failureStatus,
-            "Error"
-        )
-        XCTAssertEqual(
-            recorder.startRequests[0].retry?.attempt.failureStatus,
-            "Failed"
-        )
+        XCTAssertEqual(recorder.startRequests[0].attempt.failureStatus, "Error")
+        XCTAssertEqual(recorder.startRequests[0].retry?.attempt.failureStatus, "Failed")
     }
 
     func testHandleScreenUnlockSchedulesResumeWithRetry() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext())
         let controller = recorder.makeController()
 
         controller.handleScreenUnlock()
@@ -378,15 +194,7 @@ final class CaptureEventControllerTests: XCTestCase {
     }
 
     func testHandleUnexpectedStopRestartsAndEndsForegroundActivity() {
-        let recorder = CaptureEventControllerRecorder(
-            context: CaptureEventContext(
-                hasCaptureManager: true,
-                isCapturing: false,
-                isSetupCaptureInProgress: false,
-                hasPendingStart: false,
-                isOverlayVisible: false
-            )
-        )
+        let recorder = CaptureEventControllerRecorder(context: makeContext())
         let controller = recorder.makeController()
 
         controller.handleUnexpectedStop()
@@ -402,6 +210,21 @@ final class CaptureEventControllerTests: XCTestCase {
         XCTAssertEqual(recorder.startRequests[0].attempt.successMessage, "Capture restarted successfully")
     }
 
+    private func makeContext(
+        hasCaptureManager: Bool = true,
+        isCapturing: Bool = false,
+        isSetupCaptureInProgress: Bool = false,
+        hasPendingStart: Bool = false,
+        isOverlayVisible: Bool = false
+    ) -> CaptureEventContext {
+        CaptureEventContext(
+            hasCaptureManager: hasCaptureManager,
+            isCapturing: isCapturing,
+            isSetupCaptureInProgress: isSetupCaptureInProgress,
+            hasPendingStart: hasPendingStart,
+            isOverlayVisible: isOverlayVisible
+        )
+    }
 }
 
 @MainActor
