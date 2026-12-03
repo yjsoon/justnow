@@ -11,10 +11,19 @@
   },
   "releases": [
     {
+      "tag": "v1.5.10",
+      "version": "1.5.10",
+      "published_at": "2026-12-03",
+      "status": "Current public build",
+      "notes": [
+        "Stop drawing a blue focus box around the rewind timeline. It could appear when rewind opened or after clicking the timeline; the arrow keys and other shortcuts work as before."
+      ]
+    },
+    {
       "tag": "v1.5.9",
       "version": "1.5.9",
       "published_at": "2026-12-03",
-      "status": "Current public build",
+      "status": "Previous release",
       "notes": [
         "Update search results as you type instead of after a pause, so most searches show results in a few hundredths of a second. Searches with accented or non-Latin letters still wait for a pause in typing.",
         "Open rewind faster with a long history: JustNow no longer rereads every saved frame each time it opens."
