@@ -4,6 +4,11 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+## [1.5.10] - 2026-12-03
+
+### Fixed
+- Stop drawing a blue focus box around the rewind timeline. It could appear when rewind opened or after clicking the timeline; the arrow keys and other shortcuts work as before.
+
 ## [1.5.9] - 2026-12-03
 
 ### Changed
