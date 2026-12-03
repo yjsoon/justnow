@@ -31,6 +31,7 @@ Removed tests rely on these retained tests in other files. Do not prune or weake
 | `FrameBufferTests.testHybridClearFailureRetainsKnownStateAndNextCaptureSucceeds` | `HybridFrameRepositoryTests.testClearFailureKeepsSessionAndRAMUsableForNextCapture` | A durable clear failure leaves the hybrid repository's session and RAM state usable for the next capture. |
 | `FrameBufferTests.testHybridPostJPEGFailureIsPublishedByLaterSessionCloseWithoutRewritingPayload` | `HybridFrameRepositoryTests.testNonTerminationCloseRetriesFirstAnchorAfterPostJPEGFailure` (close) | A non-termination close completes a pending promotion left by a post-JPEG failure, reuses the written payload, and publishes it to the timeline. |
 | `FrameRepositoryTests.testPromotionRetriesAfterPostPayloadPreDatabaseFailureWithoutPhantomTimeline` | `HybridFrameRepositoryTests.testNonTerminationCloseRetriesFirstAnchorAfterPostJPEGFailure` (durable state) | Retrying a promotion whose JPEG was written but whose database step failed inserts the durable row and reuses the payload, without a phantom timeline entry before the retry. |
+| `SearchTextLayoutTests.testDiacriticInsensitiveSearchResultsHighlightTheirMatchingWords` | `TextCacheTests.testDiacriticInsensitiveSearch`, `TextCacheTests.testSearchMatchesTokenPrefixes` | An all-ASCII query with a trailing prefix token (`"CAFE res"`) matches accented indexed text through the FTS path. |
 
 ## Candidate rules
 

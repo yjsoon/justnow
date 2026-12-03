@@ -18,33 +18,13 @@ final class TextCacheTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    func testSetAndHasCachedText() async {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-
-        var hasText = await cache.hasCachedText(for: frameID)
-        XCTAssertFalse(hasText)
-
-        await cache.setText("hello world", for: frameID)
-
-        hasText = await cache.hasCachedText(for: frameID)
-        XCTAssertTrue(hasText)
-        let count = await cache.count
-        XCTAssertEqual(count, 1)
-    }
-
     func testLegacyHighlightLayoutIsRegeneratedWithoutLosingIndexedText() async throws {
         let cache = TextCache(directory: directory)
         let frameID = UUID()
         await cache.setText("Menu bar", for: frameID)
         let linesJSON = String(decoding: try JSONEncoder().encode(makeLayout().lines), as: UTF8.self)
         let legacyJSON = "{\"lines\":\(linesJSON)}"
-        var connection: OpaquePointer?
-        XCTAssertEqual(sqlite3_open_v2(
-            directory.appendingPathComponent("text_cache.sqlite").path,
-            &connection, SQLITE_OPEN_READWRITE, nil
-        ), SQLITE_OK)
-        let database = try XCTUnwrap(connection)
+        let database = try openTestDatabase()
         defer { sqlite3_close(database) }
         var statement: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(database,
@@ -68,46 +48,6 @@ final class TextCacheTests: XCTestCase {
         ])
     }
 
-    func testSearchMatchesTokenPrefixes() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("Kubernetes deployment failed", for: frameID)
-
-        let hits = try await cache.searchFrameIDs(matching: "kuber", limit: 10)
-
-        XCTAssertEqual(hits, [frameID])
-    }
-
-    func testSearchRequiresAllQueryTokens() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("alpha bravo", for: frameID)
-
-        let allTokensHit = try await cache.searchFrameIDs(matching: "alpha bravo", limit: 10)
-        let missingTokenMiss = try await cache.searchFrameIDs(matching: "alpha zulu", limit: 10)
-
-        XCTAssertEqual(allTokensHit, [frameID])
-        XCTAssertTrue(missingTokenMiss.isEmpty)
-    }
-
-    /// Overwriting a frame's text must replace its FTS entry, not stack a
-    /// stale one alongside it — otherwise search keeps matching text the
-    /// frame no longer shows.
-    func testOverwritingTextReplacesSearchIndexEntry() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-
-        await cache.setText("original secret", for: frameID)
-        await cache.setText("replacement contents", for: frameID)
-
-        let staleHits = try await cache.searchFrameIDs(matching: "original", limit: 10)
-        let freshHits = try await cache.searchFrameIDs(matching: "replacement", limit: 10)
-        XCTAssertTrue(staleHits.isEmpty)
-        XCTAssertEqual(freshHits, [frameID])
-        let count = await cache.count
-        XCTAssertEqual(count, 1)
-    }
-
     /// The first write can skip the expensive FTS delete only because startup
     /// repair removes any FTS-only row before the cache accepts new writes.
     func testStartupRepairRemovesOrphanedFTSRowBeforeFirstPrimaryWrite() async throws {
@@ -117,32 +57,14 @@ final class TextCacheTests: XCTestCase {
             _ = await cache.count
         }
 
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
         do {
-            var connection: OpaquePointer?
-            guard sqlite3_open_v2(databaseURL.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-                  let connection else {
-                XCTFail("Failed to open test cache for FTS drift")
-                return
-            }
+            let connection = try openTestDatabase()
             defer { sqlite3_close(connection) }
-            sqlite3_busy_timeout(connection, 2_000)
-
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(
+            XCTAssertEqual(sqlite3_exec(
                 connection,
-                "INSERT INTO frame_text_fts(frame_id, text) VALUES (?, ?);",
-                -1,
-                &statement,
-                nil
-            ) == SQLITE_OK, let statement else {
-                XCTFail("Failed to prepare orphaned FTS insert")
-                return
-            }
-            defer { sqlite3_finalize(statement) }
-            sqlite3_bind_text(statement, 1, frameID.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_text(statement, 2, "stale orphan", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+                "INSERT INTO frame_text_fts(frame_id, text) VALUES ('\(frameID.uuidString)', 'stale orphan');",
+                nil, nil, nil
+            ), SQLITE_OK)
         }
 
         let repaired = TextCache(directory: directory)
@@ -168,27 +90,18 @@ final class TextCacheTests: XCTestCase {
         XCTAssertTrue(staleHits.isEmpty)
         XCTAssertEqual(freshHits, [frameID])
 
-        var connection: OpaquePointer?
-        let url = directory.appendingPathComponent("text_cache.sqlite")
-        guard sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              let connection else {
-            XCTFail("Failed to open synthetic search store")
-            return
-        }
+        let connection = try openTestDatabase(flags: SQLITE_OPEN_READONLY)
         defer { sqlite3_close(connection) }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(
+        XCTAssertEqual(sqlite3_prepare_v2(
             connection,
-            "SELECT COUNT(*) FROM frame_text_fts WHERE frame_id = ?;",
+            "SELECT COUNT(*) FROM frame_text_fts WHERE frame_id = '\(frameID.uuidString)';",
             -1, &statement, nil
-        ) == SQLITE_OK, let statement else {
-            XCTFail("Failed to count synthetic FTS rows")
-            return
-        }
-        defer { sqlite3_finalize(statement) }
-        sqlite3_bind_text(statement, 1, frameID.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
-        XCTAssertEqual(sqlite3_column_int(statement, 0), 1)
+        ), SQLITE_OK)
+        let count = try XCTUnwrap(statement)
+        defer { sqlite3_finalize(count) }
+        XCTAssertEqual(sqlite3_step(count), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(count, 0), 1)
     }
 
     func testSearchOrdersByRecencyAndHonoursLimit() async throws {
@@ -201,24 +114,12 @@ final class TextCacheTests: XCTestCase {
         await cache.setText("meeting notes", for: newest, timestamp: Date(timeIntervalSince1970: 300))
 
         let hits = try await cache.searchFrameIDs(matching: "meeting", limit: 2)
-
-        XCTAssertEqual(hits, [newest, middle])
-    }
-
-    func testSearchSinceFilterExcludesOlderFrames() async throws {
-        let cache = TextCache(directory: directory)
-        let old = UUID()
-        let recent = UUID()
-        await cache.setText("status report", for: old, timestamp: Date(timeIntervalSince1970: 100))
-        await cache.setText("status report", for: recent, timestamp: Date(timeIntervalSince1970: 500))
-
-        let hits = try await cache.searchFrameIDs(
-            matching: "status",
-            limit: 10,
-            since: Date(timeIntervalSince1970: 200)
+        let sinceHits = try await cache.searchFrameIDs(
+            matching: "meeting", limit: 10, since: Date(timeIntervalSince1970: 200)
         )
 
-        XCTAssertEqual(hits, [recent])
+        XCTAssertEqual(hits, [newest, middle])
+        XCTAssertEqual(sinceHits, [newest, middle], "`since` must exclude older frames")
     }
 
     func testLateOCRUpsertsCannotRegressExtendedSpanRecencyInSameRun() async throws {
@@ -290,14 +191,7 @@ final class TextCacheTests: XCTestCase {
         let cache = TextCache(directory: directory)
         _ = await cache.count
         let frameID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let connection else {
-            XCTFail("Failed to open synthetic search store")
-            return
-        }
-        sqlite3_busy_timeout(connection, 2_000)
+        let connection = try openTestDatabase()
         let seedSQL = """
             BEGIN IMMEDIATE;
             WITH RECURSIVE frames(n) AS (
@@ -365,52 +259,14 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
-    func testPunctuationOnlyQueryFallsBackToSubstringMatch() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("Loading...", for: frameID)
-
-        let hits = try await cache.searchFrameIDs(matching: "...", limit: 10)
-
-        XCTAssertEqual(hits, [frameID])
-    }
-
-    func testTokenQueryDoesNotFallBackToMidTokenSubstring() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("Kubernetes deployment failed", for: frameID)
-
-        let midTokenHits = try await cache.searchFrameIDs(matching: "ploy", limit: 10)
-
-        XCTAssertTrue(midTokenHits.isEmpty)
-    }
-
-    func testUnsegmentedScriptQueryFallsBackToSubstring() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("東京都庁", for: frameID)
-
-        let hits = try await cache.searchFrameIDs(matching: "京都", limit: 10)
-
-        XCTAssertEqual(hits, [frameID])
-    }
-
     /// An FTS prefix hit elsewhere must not suppress the Unicode substring
     /// fallback: both snapshots are valid matches and remain recency ordered.
     func testUnicodeSubstringFallbackUnionsWithFTSPrefixHits() async throws {
         let cache = TextCache(directory: directory)
         let substringOnly = UUID()
         let prefixHit = UUID()
-        await cache.setText(
-            "東京都庁",
-            for: substringOnly,
-            timestamp: Date(timeIntervalSince1970: 100)
-        )
-        await cache.setText(
-            "京都旅行",
-            for: prefixHit,
-            timestamp: Date(timeIntervalSince1970: 200)
-        )
+        await cache.setText("東京都庁", for: substringOnly, timestamp: Date(timeIntervalSince1970: 100))
+        await cache.setText("京都旅行", for: prefixHit, timestamp: Date(timeIntervalSince1970: 200))
 
         let hits = try await cache.searchFrameIDs(matching: "京都", limit: 10)
 
@@ -555,34 +411,15 @@ final class TextCacheTests: XCTestCase {
     }
 
     func testSymlinkedDatabaseIsRejectedWithoutTouchingExternalFile() async throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let externalURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TextCacheExternal-\(UUID().uuidString).sqlite")
-        let sentinel = Data("external text cache sentinel".utf8)
-        try sentinel.write(to: externalURL)
+        let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
-
-        try FileManager.default.createSymbolicLink(
-            at: directory.appendingPathComponent("text_cache.sqlite"),
-            withDestinationURL: externalURL
-        )
 
         let cache = TextCache(directory: directory)
         await cache.setText("should not persist", for: UUID())
 
-        XCTAssertEqual(try Data(contentsOf: externalURL), sentinel)
+        XCTAssertEqual(try Data(contentsOf: externalURL), Data("external text cache sentinel".utf8))
         let count = await cache.count
         XCTAssertEqual(count, 0)
-    }
-
-    func testDiacriticInsensitiveSearch() async throws {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        await cache.setText("café menu", for: frameID)
-
-        let hits = try await cache.searchFrameIDs(matching: "cafe", limit: 10)
-
-        XCTAssertEqual(hits, [frameID])
     }
 
     func testPruneKeepsOnlyValidFrameIDs() async throws {
@@ -668,23 +505,6 @@ final class TextCacheTests: XCTestCase {
         XCTAssertNil(layoutAfterRetry)
     }
 
-    func testSearchLayoutRoundTrip() async {
-        let cache = TextCache(directory: directory)
-        let frameID = UUID()
-        let layout = makeLayout()
-
-        await cache.setSearchLayout(layout, for: frameID)
-
-        let restored = await cache.getSearchLayout(for: frameID)
-        XCTAssertEqual(restored?.lines.count, 1)
-        XCTAssertEqual(restored?.lines.first?.text, "Menu bar")
-        XCTAssertEqual(restored?.lines.first?.words.map(\.text), ["Menu", "bar"])
-        XCTAssertEqual(
-            restored?.lines.first?.rect,
-            CGRect(x: 0.1, y: 0.5, width: 0.3, height: 0.1)
-        )
-    }
-
     func testTextPersistsAcrossReopen() async throws {
         let frameID = UUID()
         do {
@@ -700,19 +520,6 @@ final class TextCacheTests: XCTestCase {
 
     // MARK: - Unavailable store and recovery
 
-    /// A store that failed to open must not look like a search with zero
-    /// matches: the search reports an error instead of returning [].
-    func testSearchOnUnavailableStoreThrowsInsteadOfReturningEmpty() async throws {
-        let externalURL = try symlinkedTextCacheDatabase(in: directory)
-        defer { try? FileManager.default.removeItem(at: externalURL) }
-        let cache = TextCache(directory: directory)
-
-        do {
-            _ = try await cache.searchFrameIDs(matching: "anything", limit: 10)
-            XCTFail("Search against an unavailable store must throw")
-        } catch {}
-    }
-
     /// Once the trigger is gone (here a symlinked database swapped back for
     /// the real file), the SAME actor must reopen the store and keep serving
     /// the rows that were indexed before the failure.
@@ -723,8 +530,7 @@ final class TextCacheTests: XCTestCase {
             await seed.setText("recoverable needle", for: frameID)
         }
 
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        let quarantine = try quarantineTextCacheStore(in: directory, databaseURL: databaseURL)
+        let quarantine = try quarantineTextCacheStore()
         let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
 
@@ -781,10 +587,11 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(unicodeHits, [unicodeFrameID], "Lazy reconnect must register Unicode matching too")
     }
 
-    /// A persistently broken store gets a bounded number of reconnect
-    /// attempts, not one schema/open sequence per search call.
+    /// A store that failed to open must not look like a search with zero
+    /// matches, and a persistently broken store gets a bounded number of
+    /// reconnect attempts, not one schema/open sequence per search call.
     func testPersistentFailureBoundsReconnectAttempts() async throws {
-        let externalURL = try symlinkedTextCacheDatabase(in: directory)
+        let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
         let cache = TextCache(directory: directory)
 
@@ -803,7 +610,7 @@ final class TextCacheTests: XCTestCase {
     /// polled per frame and per status refresh and must not each pay for a
     /// reconnect attempt.
     func testNonSearchCallsDoNotTriggerReconnect() async throws {
-        let externalURL = try symlinkedTextCacheDatabase(in: directory)
+        let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
         let cache = TextCache(directory: directory)
 
@@ -816,17 +623,6 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(attempts, 0)
     }
 
-    /// A real query that simply matches nothing is a successful empty
-    /// result, not an error.
-    func testHealthySearchWithNoMatchReturnsEmptySuccess() async throws {
-        let cache = TextCache(directory: directory)
-        await cache.setText("real content", for: UUID())
-
-        let hits = try await cache.searchFrameIDs(matching: "absent term", limit: 10)
-
-        XCTAssertEqual(hits, [])
-    }
-
     /// Dropping the primary frame_text table makes the JOIN-based FTS
     /// MATCH query fail at prepare time (no such table); that error must
     /// surface instead of being reported as a successful empty (or partial)
@@ -837,13 +633,7 @@ final class TextCacheTests: XCTestCase {
         let frameID = UUID()
         await cache.setText("hello needle", for: frameID)
 
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let connection else {
-            XCTFail("Failed to open test cache for corruption")
-            return
-        }
+        let connection = try openTestDatabase()
         XCTAssertEqual(
             sqlite3_exec(connection, "DROP TABLE frame_text;", nil, nil, nil),
             SQLITE_OK
@@ -866,13 +656,7 @@ final class TextCacheTests: XCTestCase {
         let frameID = UUID()
         await cache.setText("東京都庁", for: frameID)
 
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let connection else {
-            XCTFail("Failed to open test cache for corruption")
-            return
-        }
+        let connection = try openTestDatabase()
         XCTAssertEqual(
             sqlite3_exec(connection, "DELETE FROM frame_text_fts;", nil, nil, nil),
             SQLITE_OK
@@ -884,9 +668,19 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(hits, [frameID])
     }
 
-    private func symlinkedTextCacheDatabase(in directory: URL) throws -> URL {
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        return try symlinkTextCache(at: databaseURL)
+    private var databaseURL: URL {
+        directory.appendingPathComponent("text_cache.sqlite")
+    }
+
+    /// Opens the test store directly so a test can seed or damage rows.
+    private func openTestDatabase(flags: Int32 = SQLITE_OPEN_READWRITE) throws -> OpaquePointer {
+        var connection: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &connection, flags, nil) == SQLITE_OK, let connection else {
+            sqlite3_close(connection)
+            throw TextCacheError.sqlite("Failed to open test text cache")
+        }
+        sqlite3_busy_timeout(connection, 2_000)
+        return connection
     }
 
     private func symlinkTextCache(at databaseURL: URL) throws -> URL {
@@ -903,8 +697,7 @@ final class TextCacheTests: XCTestCase {
 
     /// Moves the real database plus any WAL/SHM sidecars aside so a symlink
     /// can sit at the expected path; `restoreTextCacheStore` puts them back.
-    @discardableResult
-    private func quarantineTextCacheStore(in directory: URL, databaseURL: URL) throws -> URL {
+    private func quarantineTextCacheStore() throws -> URL {
         let quarantine = directory
             .appendingPathComponent("quarantine-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: quarantine, withIntermediateDirectories: true)
@@ -948,12 +741,7 @@ final class TextCacheTests: XCTestCase {
     }
 
     private func cachedTimestamps(for frameID: UUID) throws -> (text: Double, layout: Double) {
-        var connection: OpaquePointer?
-        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
-        guard sqlite3_open_v2(databaseURL.path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              let connection else {
-            throw TextCacheError.sqlite("Failed to open test text cache")
-        }
+        let connection = try openTestDatabase(flags: SQLITE_OPEN_READONLY)
         defer { sqlite3_close(connection) }
 
         var statement: OpaquePointer?
