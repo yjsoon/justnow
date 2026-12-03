@@ -135,6 +135,11 @@ actor HybridFrameRepository: FrameRepository {
     /// removed only when that result can be delivered to FrameBuffer.
     private var pendingCaptureEffects: [ActiveCaptureKey: FrameRepositoryEffects] = [:]
     private var durableEntriesBySpanID: [UUID: TimelineEntry] = [:]
+    /// Every durable row as `disk.orderedTimeline()` would return it, kept
+    /// current from this actor's own durable writes so opening the overlay
+    /// does not re-read the whole history. nil until a snapshot reads it, and
+    /// again after any failed durable write, so the next snapshot re-reads.
+    private var durableTimelineCache: DurableTimelineCache?
     /// Successful session-end effects are retained until the durable session
     /// close also succeeds. A retry then returns every effect once without
     /// repeating promotions or checkpoints which already committed.
@@ -167,31 +172,72 @@ actor HybridFrameRepository: FrameRepository {
     }
 
     func cleanupOrphans() async throws {
+        durableTimelineCache = nil
         try await disk.cleanupOrphans()
     }
 
     func orderedTimeline() async -> [TimelineEntry] {
-        let durable = await disk.orderedTimeline()
+        let durable = DurableTimelineCache(entries: await disk.orderedTimeline())
         let resident = await ring.entries()
         return mergedTimeline(durable: durable, resident: resident)
     }
 
+    /// Durable entries keep their ordering between opens, so the merge only
+    /// coalesces the resident overlay and re-sorts an almost sorted array.
     private func mergedTimeline(
-        durable: [TimelineEntry],
+        durable: DurableTimelineCache,
         resident: [TimelineEntry]
     ) -> [TimelineEntry] {
-        var coalesced: [UUID: (entry: TimelineEntry, sourcePriority: Int)] = [:]
-        for entry in durable {
-            coalesced[entry.span.id] = (entry, 0)
+        var overlay: [UUID: (entry: TimelineEntry, sourcePriority: Int)] = [:]
+        func overlayCoalesce(_ entry: TimelineEntry) {
+            if overlay[entry.span.id] == nil, let index = durable.indexBySpanID[entry.span.id] {
+                overlay[entry.span.id] = (durable.entries[index], 0)
+            }
+            coalesce(entry, sourcePriority: 2, into: &overlay)
         }
         for entry in resident {
-            coalesce(entry, sourcePriority: 2, into: &coalesced)
+            overlayCoalesce(entry)
         }
         for state in policyStates.values {
             guard let active = state.active, active.residency == .durableOnly else { continue }
-            coalesce(active.entry, sourcePriority: 2, into: &coalesced)
+            overlayCoalesce(active.entry)
         }
-        return coalesced.values.map(\.entry).sorted(by: timelineOrder)
+        var merged = durable.entries.map { overlay[$0.span.id]?.entry ?? $0 }
+        merged.append(contentsOf: overlay.values.lazy
+            .filter { durable.indexBySpanID[$0.entry.span.id] == nil }
+            .map(\.entry))
+        merged.sort(by: timelineOrder)
+        return merged
+    }
+
+    private func recordDurableWrite(_ entry: TimelineEntry) {
+        durableEntriesBySpanID[entry.span.id] = entry
+        durableTimelineCache?.upsert(entry)
+    }
+
+    private func promoteDurably(
+        _ entry: TimelineEntry,
+        jpegData: Data
+    ) async throws -> DurablePersistenceResult {
+        do {
+            let result = try await disk.promoteVolatileEntry(entry, jpegData: jpegData)
+            recordDurableWrite(result.entry)
+            return result
+        } catch {
+            durableTimelineCache = nil
+            throw error
+        }
+    }
+
+    private func checkpointDurably(_ span: TimelineSpan) async throws -> DurablePersistenceResult {
+        do {
+            let result = try await disk.checkpointPromotedSpan(span)
+            recordDurableWrite(result.entry)
+            return result
+        } catch {
+            durableTimelineCache = nil
+            throw error
+        }
     }
 
     func beginCaptureSession(at startedAt: Date) async throws -> CaptureSession {
@@ -489,7 +535,14 @@ actor HybridFrameRepository: FrameRepository {
 
     func acquireCurrentTimelineSnapshotLease() async -> FrameRepositoryLeasedTimelineSnapshot {
         await withMutationPermit {
-            let durableEntries = await self.disk.orderedTimeline()
+            var durableEntries: DurableTimelineCache
+            if let cached = self.durableTimelineCache {
+                durableEntries = cached
+            } else {
+                durableEntries = DurableTimelineCache(entries: await self.disk.orderedTimeline())
+            }
+            durableEntries.sort(by: self.timelineOrder)
+            self.durableTimelineCache = durableEntries
             let residentSnapshot = await self.ring.acquireTimelineSnapshotLease()
             let lease = HybridPayloadLease(
                 repository: self,
@@ -545,7 +598,14 @@ actor HybridFrameRepository: FrameRepository {
     private func pruneSpansWithMutationPermit(
         ids: Set<UUID>
     ) async throws -> FrameRepositoryInvalidation {
-        let durableInvalidation = try await disk.pruneSpans(ids: ids)
+        let durableInvalidation: FrameRepositoryInvalidation
+        do {
+            durableInvalidation = try await disk.pruneSpans(ids: ids)
+        } catch {
+            durableTimelineCache = nil
+            throw error
+        }
+        durableTimelineCache?.remove(spanIDs: ids.union(durableInvalidation.spanIDs))
         let residentEviction = await ring.removeSpans(ids: ids)
         let removedFrameIDs = Set(residentEviction.entries.map(\.frame.id))
         let stillInRing = Set((await ring.entries()).map(\.frame.id))
@@ -577,6 +637,7 @@ actor HybridFrameRepository: FrameRepository {
     func clear() async throws {
         try await withMutationPermit {
             var committedCleanupError: Error?
+            self.durableTimelineCache = nil
             do {
                 try await self.disk.clear()
             } catch let error as FrameStoreError {
@@ -718,8 +779,7 @@ actor HybridFrameRepository: FrameRepository {
                since: canonical.span.observedThroughAt,
                at: proposed.span.observedThroughAt
            ) {
-            let result = try await disk.checkpointPromotedSpan(proposed.span)
-            durableEntriesBySpanID[result.entry.span.id] = result.entry
+            let result = try await checkpointDurably(proposed.span)
             let reconciled = await ring.reconcile(entry: result.entry)
             let currentEntry = reconciled ?? result.entry
             var updated = active
@@ -773,11 +833,7 @@ actor HybridFrameRepository: FrameRepository {
         guard let pending = pendingPromotions[key] else {
             preconditionFailure("Missing pending promotion")
         }
-        let result = try await disk.promoteVolatileEntry(
-            pending.entry,
-            jpegData: pending.jpegData
-        )
-        durableEntriesBySpanID[result.entry.span.id] = result.entry
+        let result = try await promoteDurably(pending.entry, jpegData: pending.jpegData)
 
         var effects = FrameRepositoryEffects.empty
         let currentEntry: TimelineEntry
@@ -837,8 +893,7 @@ actor HybridFrameRepository: FrameRepository {
         for key: ActiveCaptureKey
     ) async throws -> FrameRepositoryEffects {
         guard var active = policyStates[key]?.active else { return .empty }
-        let result = try await disk.checkpointPromotedSpan(active.entry.span)
-        durableEntriesBySpanID[result.entry.span.id] = result.entry
+        let result = try await checkpointDurably(active.entry.span)
         let reconciled = await ring.reconcile(entry: result.entry)
         active.entry = reconciled ?? result.entry
         active.canonicalDurableEntry = result.entry
@@ -1135,5 +1190,42 @@ actor HybridFrameRepository: FrameRepository {
             await mutationGate.release()
             throw error
         }
+    }
+}
+
+/// Durable timeline rows with a span-ID index for in-place upserts.
+private nonisolated struct DurableTimelineCache: Sendable {
+    private(set) var entries: [TimelineEntry]
+    private(set) var indexBySpanID: [UUID: Int]
+
+    init(entries: [TimelineEntry]) {
+        self.entries = entries
+        indexBySpanID = Self.index(entries)
+    }
+
+    mutating func upsert(_ entry: TimelineEntry) {
+        if let index = indexBySpanID[entry.span.id] {
+            entries[index] = entry
+        } else {
+            indexBySpanID[entry.span.id] = entries.count
+            entries.append(entry)
+        }
+    }
+
+    mutating func remove(spanIDs: Set<UUID>) {
+        guard !spanIDs.isEmpty else { return }
+        entries.removeAll { spanIDs.contains($0.span.id) }
+        indexBySpanID = Self.index(entries)
+    }
+
+    /// Re-indexes only when the order changed; between opens it rarely does.
+    mutating func sort(by areInIncreasingOrder: (TimelineEntry, TimelineEntry) -> Bool) {
+        guard zip(entries, entries.dropFirst()).contains(where: { areInIncreasingOrder($1, $0) }) else { return }
+        entries.sort(by: areInIncreasingOrder)
+        indexBySpanID = Self.index(entries)
+    }
+
+    private static func index(_ entries: [TimelineEntry]) -> [UUID: Int] {
+        Dictionary(entries.enumerated().map { ($1.span.id, $0) }, uniquingKeysWith: { _, last in last })
     }
 }

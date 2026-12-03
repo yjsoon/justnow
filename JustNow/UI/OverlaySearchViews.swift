@@ -39,7 +39,7 @@ struct SearchBarView: View {
                     focus.wrappedValue = .timeline
                 }
 
-            if viewModel.isSearchLoading {
+            if viewModel.isSearchLoadingIndicatorVisible {
                 SearchingStatusBadge()
             } else if viewModel.shouldShowSearchFailure {
                 // A failed search must not masquerade as a successful

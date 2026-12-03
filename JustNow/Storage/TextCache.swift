@@ -328,6 +328,14 @@ actor TextCache {
         }) ?? false
     }
 
+    /// Queries with a non-ASCII token, or without any FTS token, scan the
+    /// text of every cached frame; all other queries are answered by the index.
+    nonisolated static func requiresTextScan(_ query: String) -> Bool {
+        SearchQueryTokeniser.tokens(from: query).isEmpty
+            || query.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .contains { !$0.isEmpty && !$0.allSatisfy(\.isASCII) }
+    }
+
     /// Search indexed OCR text and return matching frame IDs ordered by recency.
     /// Throws when the store is unavailable or a query fails; a genuine empty
     /// match is a successful empty result, never an error.
@@ -363,7 +371,7 @@ actor TextCache {
                     try searchFrameIDs(
                         query: query,
                         matchQuery: matchQuery,
-                        includesSubstringFallback: !literalTokens.isEmpty || matchQuery == nil,
+                        includesSubstringFallback: Self.requiresTextScan(query),
                         literalTokens: literalTokens,
                         asciiMatchQuery: asciiMatchQuery,
                         limit: safeLimit,
