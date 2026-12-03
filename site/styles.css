@@ -280,26 +280,6 @@ img {
   border-color: var(--kbd-border);
 }
 
-/* ---- Screenshot ---- */
-
-.screenshot {
-  margin: 0 0 var(--space-2xl);
-}
-
-.screenshot img {
-  width: 100%;
-  height: auto;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  box-shadow: 0 4px 24px var(--shadow-subtle);
-}
-
-.screenshot figcaption {
-  margin-top: var(--space-sm);
-  font-size: var(--text-sm);
-  color: var(--text-soft);
-}
-
 /* ---- Sections ---- */
 
 .why,
