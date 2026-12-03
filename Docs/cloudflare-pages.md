@@ -24,7 +24,7 @@ Before deployment:
 1. Inspect `npx wrangler whoami` and the target project configuration. Confirm the intended account owns `justnow-site` and its `justnow.tk.sg` domain; successful authentication alone is not target verification. Stop if the account or target is ambiguous.
 2. Check `wrangler.jsonc` and any `CLOUDFLARE_PAGES_*` environment/CLI overrides without exposing credentials. Confirm the intended branch/environment (production normally `main`), source revision, and generated site diff. Branch and commit labels must describe the content actually being deployed.
 3. Validate site metadata, release notes, feed and links as applicable. The deploy helper allows dirty content (`--commit-dirty=true`); prefer the intended committed state and do not mistake a supplied commit hash for proof that the payload matches it.
-4. Confirm any dashboard Git integration/automatic builds before a related push. Repository scripts use direct upload; neither the repo configuration nor archived GitHub Actions proves whether Cloudflare-side Git builds are enabled. Do not enable, disable, or reconfigure them without authorization.
+4. Confirm any dashboard Git integration/automatic builds before a related push. Repository scripts use direct upload; the repo configuration does not prove whether Cloudflare-side Git builds are enabled. Do not enable, disable, or reconfigure them without authorization.
 
 ## Deploying updates
 
@@ -38,8 +38,6 @@ From the repository root, after the checks above, deploy the current committed s
 ```
 
 Use the approved branch/target for non-production work, not `main` by habit. The helper also accepts `--commit-message`. It deploys the local directory regardless of the commit metadata supplied.
-
-Stable runs of `./Scripts/local-release-publish.sh` call this helper automatically unless `--skip-site-deploy` is passed. That flag can stage validation and a subsequent deployment within the authorized release; it does not remove the requirement to update the website. The publisher can warn on appcast failure and still deploy; follow [release checks](release-and-distribution.md#release-checks-and-current-limitations), not just its exit status.
 
 After production deployment, verify the intended version/content and HTTPS responses at:
 

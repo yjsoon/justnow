@@ -4,7 +4,7 @@ This document is for maintainers preparing official macOS builds for GitHub Rele
 
 Official distribution preparation, notarisation, and publication require authorization for those actions. Routine local-install signing is a separate permission; see [local development](local-development.md). An authorized stable publication includes the release's website metadata, release notes, appcast, and Cloudflare deployment unless the user excludes them. It does not authorize unrelated site/infrastructure changes, tag creation/movement, pushes/merges, or unrequested replacement of existing release assets.
 
-GitHub Actions builds and publishes stable releases, the website, and the signed Sparkle feed on version-tag pushes. Local packaging/publishing remains available as an alternative. Both paths use `Scripts/local-release-build.sh` to sign the app, notarise and staple it before packaging, then notarise and staple the DMG.
+GitHub Actions builds and publishes stable releases, the website, and the signed Sparkle feed on version-tag pushes. The workflow uses `Scripts/local-release-build.sh` to sign the app, notarise and staple it before packaging, then notarise and staple the DMG.
 
 ## GitHub Actions setup
 
@@ -14,9 +14,9 @@ The active [Release workflow](../.github/workflows/release.yml) runs on `macos-2
 
 Release tests and the universal build share `$RUNNER_TEMP/justnow-swiftpm` through `SWIFTPM_PACKAGE_DIRECTORY`, while retaining separate, uncached build products. Both Xcode invocations require the committed `Package.resolved` pins (HotKey and Sparkle); a stale lockfile fails instead of silently updating dependencies. Ordinary local packaging keeps its existing defaults unless this environment variable is set. Unit Tests already reuses its default package directory between scheme listing and testing, so that workflow needs no change.
 
-Cross-run caching was evaluated but is not enabled. A native Mac prototype produced a 63 MB source-only archive: local cold resolution varied from 3.84 to 9.42 seconds, versus about 1.9–2.1 seconds for decompression plus restored resolution, before any GitHub transfer/action overhead. That leaves as little as 1.94 seconds of margin and does not establish a net hosted-runner saving. Including binary artifacts enlarged the archive without avoiding Sparkle's download; including resolver metadata avoided that download but introduced absolute-path compatibility requirements. Keeping the live package directory within one job avoids those archive costs and retains valid metadata without sharing state between runners, toolchains, architectures, or tags. No DerivedData, app products, signing credentials, or keychains are cached.
+Cross-run caching was evaluated and is not enabled: it did not show a net saving on hosted runners. No DerivedData, app products, signing credentials, or keychains are cached.
 
-Homebrew, Pillow, and Wrangler remain uncached. In [release run 38125999960](https://github.com/yjsoon/justnow/actions/runs/38125999960), Homebrew plus Pillow took 8 seconds and Wrangler took 10 seconds. Populating them on every main-branch test just to support occasional releases would add work; caching only on release tags would mostly help same-tag retries. Wrangler currently pins its top-level version but has no committed transitive npm lockfile, so skipping installation from a completed-tree cache would also freeze an otherwise floating dependency graph. These small installs do not justify that policy change. No extra cache-primer job is needed for these single-job workflows.
+Homebrew, Pillow, and Wrangler are installed uncached on each release run; they take seconds.
 
 ### Repository configuration
 
@@ -67,13 +67,13 @@ If export fails, stop and recover the original key. Generating a new key would b
 - **Stable release:** prepare the approved version/build bump and notes, create the version tag at the intended revision, then push that specific `vX.Y.Z` tag. The push is the publication trigger; it includes GitHub release creation and production website/feed deployment. Only push when those actions are authorised. Tag pushes made by another workflow using `GITHUB_TOKEN` will not trigger a new run.
 - CI creates a draft with GitHub-generated release notes if none exists. To use curated notes, prepare a draft for the version tag before pushing it. CI uses its body and publishes it only after feed validation and both asset uploads/download checks succeed. Empty/unusable notes fail publication. Prerelease tags such as `v1.6.0-beta.1` and GitHub prereleases are deliberately rejected by this stable pipeline.
 - Runs share one concurrency group to protect the stable feed; release one version at a time (GitHub can replace an older pending run with a newer pending run). Both the marketing version and build number must advance; an unchanged same-tag/build recovery is allowed. CI reads deployed metadata/feed, disables Sparkle's default three-version pruning, and checks that historical enclosure URLs, sizes, and signatures survive generation.
-- Existing assets are never overwritten. CI can reuse an existing asset only if downloaded bytes exactly match the built artifact. A fresh rebuild may differ because of signing timestamps; inspect partial publication rather than blindly rerunning. Recovery should use the retained exact binaries/generated site and separate explicit authorization where replacement/deployment is needed. Do not combine the local publisher and CI uploads for the same release.
+- Existing assets are never overwritten. CI can reuse an existing asset only if downloaded bytes exactly match the built artifact. A fresh rebuild may differ because of signing timestamps; inspect partial publication rather than blindly rerunning. Recovery should use the retained exact binaries/generated site and separate explicit authorization where replacement/deployment is needed.
 
 The ZIP contains the signed, notarised, and stapled app (the ZIP archive itself cannot be stapled); the DMG is stapled separately. Sparkle verifies the exact ZIP's EdDSA signature; CI compares its downloaded GitHub asset with the signed local ZIP before deploying the feed. It checks public metadata, notes, and feed bytes after deployment. GitHub publication and Cloudflare deployment are not atomic: a failed deployment can leave a published release with the old website/feed; the job reports failure, not complete publication.
 
 CI retains the generated `site/` artifact for 90 days and does **not** push generated files or rewrite tags. The deployed `releases.json` and `appcast.xml` are the CI release ledger. Reconcile `site/releases.json`, `site/releases/index.html`, and `site/appcast.xml` from the successful run's artifact into source control before unrelated site deployments; otherwise a manual deployment from stale checked-in files can roll back the public feed. Deployment metadata records the tag commit plus dirty generated files, not a fictitious `main` source commit.
 
-If present, `.env.release.local` (or `RELEASE_ENV_FILE`) is sourced by the local release scripts. Use it for gitignored machine-local credentials such as `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, and `APPLE_API_KEY_ISSUER_ID`. Inspect only necessary configuration without printing secrets. Environment overrides can enable distribution signing/notarisation; file presence is not authorization to use them. Sparkle appcast generation also uses the configured private keychain account in `Scripts/sparkle-config.sh`.
+If present, `.env.release.local` (or `RELEASE_ENV_FILE`) is sourced by `local-release-build.sh` and `local-install-app.sh`. Use it for gitignored machine-local credentials such as `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, and `APPLE_API_KEY_ISSUER_ID`. Inspect only necessary configuration without printing secrets. Environment overrides can enable distribution signing/notarisation; file presence is not authorization to use them. Sparkle appcast generation also uses the configured private keychain account in `Scripts/sparkle-config.sh`.
 
 ## Local packaging
 
@@ -126,64 +126,6 @@ Local notarisation prerequisites:
 - the API key ID
 - the Developer Team ID
 - the issuer ID for Team API keys
-
-## Local publish flow
-
-Use the local publish helper only for authorized publication. Replace `vX.Y.Z` with the approved tag:
-
-```bash
-./Scripts/local-release-publish.sh vX.Y.Z \
-  --title "JustNow vX.Y.Z" \
-  --identity "Developer ID Application: Name (TEAMID)" \
-  --team TEAMID \
-  --api-key /path/to/AuthKey_KEYID.p8 \
-  --api-key-id KEYID \
-  --api-issuer ISSUER-UUID
-```
-
-What the publish helper does:
-
-- requires the tag to already exist on `origin`
-- checks that the tag matches the Xcode `MARKETING_VERSION` and that `CURRENT_PROJECT_VERSION` is consistent across configs
-- builds a signed app ZIP and signed, notarised, stapled DMG unless `--skip-build` is used
-- creates the GitHub release if needed, otherwise uploads with `--clobber`
-- reads back the published GitHub release metadata and notes
-- for stable releases with nonempty notes, refreshes `site/releases.json`, regenerates `site/releases/index.html`, and attempts to rebuild `site/appcast.xml` from the local ZIP uploaded in this flow
-- deploys `site/` to Cloudflare Pages by default after those steps
-- prints the final GitHub release URL
-
-Draft and prerelease GitHub releases intentionally skip the public site and Sparkle appcast update steps for now. The main feed only tracks stable releases.
-
-Optional publish flags:
-
-- `--notes-file <path>` to use custom release notes
-- `--draft` to create a draft release
-- `--prerelease` to create a prerelease
-- `--skip-build` to upload existing `dist/` artefacts without rebuilding
-- `--skip-site-deploy` to regenerate metadata/feed without deploying `site/` to Cloudflare Pages; this does not skip Sparkle signing/keychain use
-
-### Release checks and current limitations
-
-Before invoking the helper, confirm the GitHub repository/account, approved tag and source revision, version/build numbers, signing team/identity, and artifact provenance. The helper checks tag existence and version strings, not that the checkout or prebuilt artifacts match the tag. Existing releases take the upload-with-`--clobber` path; confirm replacement is authorized. Draft/prerelease flags only apply on creation, not when uploading to an existing release.
-
-For a stable release, complete the release/site outcome even if the script skips or warns:
-
-- Provide nonempty release notes. Empty notes skip metadata, feed, and deployment; drafts/prereleases intentionally leave the stable feed unchanged.
-- Check generated version/build numbers, release notes, enclosure URLs, sizes, and Sparkle signature against the exact uploaded ZIP. Verify expected app/DMG signing and app/DMG notarisation/stapling evidence. Appcast generation uses the local ZIP, not a freshly downloaded copy of the published asset.
-- **Appcast failure is only a warning in the publisher.** It can still deploy a stale or invalid feed. For a validation checkpoint before deployment, use `--skip-site-deploy`, validate the generated files, then deploy explicitly as part of the same authorized stable release. This stages deployment; it does not omit the website update.
-- Review and commit generated `site/releases.json`, `site/releases/`, and `site/appcast.xml` changes as part of the release work. The scripts do not commit them. Push/merge only when authorized. Deploy from the intended committed release state using [Cloudflare target checks](cloudflare-pages.md); if the helper already deployed dirty generated files, redeploy their committed state so deployment metadata matches the released content. Do not label an unrelated branch/commit as `main` merely because the helper defaults to it.
-- Verify the public version, release notes, feed, and asset links after deployment. Report partial publication honestly; do not blindly rerun a command that may overwrite already-published assets.
-
-These are operator checks, not safeguards already enforced by the scripts. Script hardening is separate work.
-
-## Archived workflows
-
-The previous GitHub-hosted release and site deployment workflows have been archived to:
-
-- `.github/archived-workflows/release.yml.disabled`
-- `.github/archived-workflows/site.yml.disabled`
-
-These are historical references, not supported publishing paths. The active `.github/workflows/release.yml` reuses the current packager and deploys to Cloudflare Pages, not GitHub Pages. `unit-tests.yml` and `opencode.yml` do not publish releases.
 
 ## Public site
 
