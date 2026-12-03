@@ -1269,11 +1269,8 @@ final class FrameStoreTests: XCTestCase {
         let displayID = UUID()
         let base = Date(timeIntervalSince1970: 10_000)
         let prefix = try XCTUnwrap(ImageEncoder.jpegData(from: makeImage(width: 32, height: 24), quality: 0.8))
-        // Exact comparison must not inherit the observer's comparable-size cap.
-        let jpeg = prefix + Data(
-            repeating: 0xA5,
-            count: CapturePersistenceInstrumentation.maximumComparableJPEGBytes + 1
-        )
+        // Exact comparison has no payload-size cap, so use a payload above 2 MiB.
+        let jpeg = prefix + Data(repeating: 0xA5, count: 2 * 1024 * 1024 + 1)
         _ = try await store.beginCaptureSession(at: base)
         let first = StoredFrame(
             id: UUID(), timestamp: base, hash: 1,

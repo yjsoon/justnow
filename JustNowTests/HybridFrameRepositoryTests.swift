@@ -171,7 +171,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
         )
 
         XCTAssertEqual(dropped.mutation, .none)
-        XCTAssertEqual(dropped.outcome.disposition, .pressureDrop)
+        XCTAssertEqual(dropped.outcome, .pressureDrop)
         var counts = await durable.capturedMutationCallCounts()
         XCTAssertEqual(counts, .zero)
 
@@ -203,8 +203,8 @@ final class HybridFrameRepositoryTests: XCTestCase {
             jpegData: aJPEG
         )
 
-        XCTAssertEqual(droppedB.outcome.disposition, .pressureDrop)
-        XCTAssertEqual(laterA.outcome.disposition, .pressureDrop)
+        XCTAssertEqual(droppedB.outcome, .pressureDrop)
+        XCTAssertEqual(laterA.outcome, .pressureDrop)
         let timeline = await repository.orderedTimeline()
         XCTAssertEqual(timeline.count, 1)
         XCTAssertEqual(timeline.first?.frame.id, firstA.id)
@@ -232,8 +232,8 @@ final class HybridFrameRepositoryTests: XCTestCase {
         )
         _ = await lease.release()
 
-        XCTAssertEqual(volatileResult.outcome.disposition, .durableFrame)
-        XCTAssertEqual(spillResult.outcome.disposition, .durableFrame)
+        XCTAssertEqual(volatileResult.outcome, .durableFrame)
+        XCTAssertEqual(spillResult.outcome, .durableFrame)
         XCTAssertEqual(anchorReason(in: spillResult.effects), .capacitySpill)
         let statistics = await repository.storageStatistics()
         let durableJPEGPayloadBytes = await repository.durableJPEGPayloadBytes()
@@ -266,7 +266,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
               case .extended(let extended) = secondResult.mutation else {
             return XCTFail("Expected an insert followed by an exact-byte extension")
         }
-        XCTAssertEqual(secondResult.outcome.disposition, .durableFrame)
+        XCTAssertEqual(secondResult.outcome, .durableFrame)
         XCTAssertEqual(extended.id, inserted.span.id)
         XCTAssertEqual(extended.observationCount, 2)
         XCTAssertEqual(extended.observedThroughAt, second.timestamp)
@@ -344,7 +344,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
               case .inserted(let spilledSpan) = spill.mutation else {
             return XCTFail("The later durable spill must start a new logical span")
         }
-        XCTAssertEqual(spill.outcome.disposition, .durableFrame)
+        XCTAssertEqual(spill.outcome, .durableFrame)
         XCTAssertNotEqual(spilledSpan.span.id, originalSpan.span.id)
         XCTAssertEqual(spilledSpan.span.frameID, laterSpill.id)
 
@@ -416,7 +416,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
         let result = try await admissionTask.value
         _ = await leasedSnapshot.lease.release()
 
-        XCTAssertEqual(result.outcome.disposition, .durableFrame)
+        XCTAssertEqual(result.outcome, .durableFrame)
         let statistics = await repository.storageStatistics()
         XCTAssertEqual(statistics.volatileFrameCount, 2)
     }
@@ -570,8 +570,8 @@ final class HybridFrameRepositoryTests: XCTestCase {
             let latestResult = try await repository.recordEncodedCapture(
                 latest, jpegData: makeJPEG(seed: 3)
             )
-            XCTAssertEqual(olderResult.outcome.disposition, .volatileFrame)
-            XCTAssertEqual(latestResult.outcome.disposition, .volatileFrame)
+            XCTAssertEqual(olderResult.outcome, .volatileFrame)
+            XCTAssertEqual(latestResult.outcome, .volatileFrame)
             _ = try await repository.endCaptureSession(id: session.id, reason: .paused)
             // With no active session, normal shutdown can only flush the repository.
             await repository.flush()
@@ -602,7 +602,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
             let firstSession = try await repository.beginCaptureSession(at: anchorA.timestamp)
             for (index, frame) in [anchorA, anchorB, olderB, latestB].enumerated() {
                 let result = try await repository.recordEncodedCapture(frame, jpegData: makeJPEG(seed: index))
-                if index >= 2 { XCTAssertEqual(result.outcome.disposition, .volatileFrame) }
+                if index >= 2 { XCTAssertEqual(result.outcome, .volatileFrame) }
             }
             _ = try await repository.endCaptureSession(id: firstSession.id, reason: .paused)
 
@@ -611,8 +611,8 @@ final class HybridFrameRepositoryTests: XCTestCase {
             _ = try await repository.recordEncodedCapture(nextAnchorA, jpegData: makeJPEG(seed: 4))
             let olderResult = try await repository.recordEncodedCapture(olderA, jpegData: makeJPEG(seed: 6))
             let latestResult = try await repository.recordEncodedCapture(latestA, jpegData: makeJPEG(seed: 5))
-            XCTAssertEqual(olderResult.outcome.disposition, .volatileFrame)
-            XCTAssertEqual(latestResult.outcome.disposition, .volatileFrame)
+            XCTAssertEqual(olderResult.outcome, .volatileFrame)
+            XCTAssertEqual(latestResult.outcome, .volatileFrame)
             let effects = try await repository.endCaptureSession(id: lastSession.id, reason: .termination)
             XCTAssertEqual(anchorReason(in: effects), .termination)
             XCTAssertEqual(effects.newlyDurableEntries.map(\.frame.id), [latestA.id])
@@ -727,8 +727,8 @@ final class HybridFrameRepositoryTests: XCTestCase {
 
         XCTAssertEqual(anchorReason(in: first.effects), .firstInSession)
         XCTAssertEqual(anchorReason(in: major.effects), .majorChange)
-        XCTAssertEqual(zero.outcome.disposition, .volatileFrame)
-        XCTAssertEqual(afterZero.outcome.disposition, .volatileFrame)
+        XCTAssertEqual(zero.outcome, .volatileFrame)
+        XCTAssertEqual(afterZero.outcome, .volatileFrame)
         XCTAssertEqual(anchorReason(in: ordinary.effects), .ordinary)
     }
 
@@ -762,7 +762,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
         )
         counts = await durable.capturedMutationCallCounts()
         XCTAssertEqual(counts.checkpointPromotedSpan, 1)
-        XCTAssertEqual(checkpoint.outcome.disposition, .spanCheckpoint)
+        XCTAssertEqual(checkpoint.outcome, .spanCheckpoint)
         let timeline = await repository.orderedTimeline()
         XCTAssertEqual(timeline.first?.span.observationCount, 4)
     }
@@ -831,13 +831,6 @@ final class HybridFrameRepositoryTests: XCTestCase {
             }.count,
             1
         )
-        let instrumentation = CapturePersistenceInstrumentation()
-        // Replayed outbox effects do not carry the current capture's JPEG
-        // context; the repository decision must still be counted exactly once.
-        instrumentation.recordRepositoryEffects(recovered.effects)
-        let snapshot = instrumentation.currentSnapshot()
-        XCTAssertEqual(snapshot.duplicateRepositorySaves, 1)
-        XCTAssertEqual(snapshot.repositoryExactDuplicateFrames, 1)
         let counts = await durable.capturedMutationCallCounts()
         XCTAssertEqual(counts.promoteVolatileEntry, 5)
     }
@@ -909,15 +902,6 @@ final class HybridFrameRepositoryTests: XCTestCase {
         XCTAssertEqual(effects.newlyDurableEntries.map(\.frame.id), [tail.id])
         let counts = await durable.capturedMutationCallCounts()
         XCTAssertEqual(counts.promoteVolatileEntry, 2)
-
-        let instrumentation = CapturePersistenceInstrumentation()
-        instrumentation.recordRepositoryEffects(effects)
-        let snapshot = instrumentation.currentSnapshot()
-        XCTAssertEqual(snapshot.durableRepositorySaves, 1)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.logicalDurableJPEGEventBytes, 1)
-        XCTAssertEqual(snapshot.metadataTransactions, 1)
-        XCTAssertEqual(snapshot.terminationAnchorRepositorySaves, 0)
 
         let repeatedEffects = try await repository.endCaptureSession(id: session.id, reason: .paused)
         XCTAssertEqual(repeatedEffects, .empty)
@@ -1052,7 +1036,7 @@ final class HybridFrameRepositoryTests: XCTestCase {
         in effects: FrameRepositoryEffects
     ) -> FrameRepositoryDurableAnchorReason? {
         for event in effects.persistenceEvents {
-            if case .durableAnchor(reason: let reason, _, _, _, _, _) = event {
+            if case .durableAnchor(reason: let reason, _) = event {
                 return reason
             }
         }

@@ -121,8 +121,6 @@ actor HybridFrameRepository: FrameRepository {
     private struct PromotionCompletion: Sendable {
         let entry: TimelineEntry
         let effects: FrameRepositoryEffects
-        let wroteDurableJPEG: Bool
-        let metadataByteCount: Int
     }
 
     private let disk: any HybridDurableRepository
@@ -331,10 +329,7 @@ actor HybridFrameRepository: FrameRepository {
             if retriesSameObservation {
                 return completeCaptureResult(FrameRepositorySaveResult(
                     mutation: .inserted(completion.entry),
-                    outcome: .durableFrame(
-                        wroteDurableJPEG: completion.wroteDurableJPEG,
-                        metadataByteCount: completion.metadataByteCount
-                    ),
+                    outcome: .durableFrame,
                     effects: effects
                 ), for: key)
             }
@@ -391,10 +386,7 @@ actor HybridFrameRepository: FrameRepository {
             effects.merge(completion.effects)
             return completeCaptureResult(FrameRepositorySaveResult(
                 mutation: .inserted(completion.entry),
-                outcome: .durableFrame(
-                    wroteDurableJPEG: completion.wroteDurableJPEG,
-                    metadataByteCount: completion.metadataByteCount
-                ),
+                outcome: .durableFrame,
                 effects: effects
             ), for: key)
         }
@@ -450,10 +442,7 @@ actor HybridFrameRepository: FrameRepository {
             effects.merge(completion.effects)
             return completeCaptureResult(FrameRepositorySaveResult(
                 mutation: .inserted(completion.entry),
-                outcome: .durableFrame(
-                    wroteDurableJPEG: completion.wroteDurableJPEG,
-                    metadataByteCount: completion.metadataByteCount
-                ),
+                outcome: .durableFrame,
                 effects: effects
             ), for: key)
         }
@@ -717,10 +706,7 @@ actor HybridFrameRepository: FrameRepository {
             effects.merge(completion.effects)
             return FrameRepositorySaveResult(
                 mutation: .extended(completion.entry.span),
-                outcome: .durableFrame(
-                    wroteDurableJPEG: completion.wroteDurableJPEG,
-                    metadataByteCount: completion.metadataByteCount
-                ),
+                outcome: .durableFrame,
                 effects: effects
             )
         }
@@ -743,19 +729,12 @@ actor HybridFrameRepository: FrameRepository {
             policyStates[key]?.lastAcceptedObservationAt = frame.timestamp
             policyStates[key]?.lastAcceptedHash = frame.hash
             effects.timelineUpserts.append(currentEntry)
-            if result.logicalMetadataByteCount > 0 {
-                effects.persistenceEvents.append(
-                    .spanCheckpoint(
-                        frameID: currentEntry.frame.id,
-                        metadataByteCount: result.logicalMetadataByteCount
-                    )
-                )
+            if result.effect != .noOp {
+                effects.persistenceEvents.append(.spanCheckpoint(frameID: currentEntry.frame.id))
             }
             return FrameRepositorySaveResult(
                 mutation: .extended(currentEntry.span),
-                outcome: .spanCheckpoint(
-                    metadataByteCount: result.logicalMetadataByteCount
-                ),
+                outcome: .spanCheckpoint,
                 effects: effects
             )
         }
@@ -837,21 +816,9 @@ actor HybridFrameRepository: FrameRepository {
         effects.timelineUpserts.append(currentEntry)
         effects.newlyDurableEntries.append(currentEntry)
         effects.persistenceEvents.append(
-            .durableAnchor(
-                reason: pending.reason,
-                wroteDurableJPEG: result.wroteDurableJPEG,
-                jpegData: result.wroteDurableJPEG ? pending.jpegData : nil,
-                frameID: currentEntry.frame.id,
-                displayID: currentEntry.span.displayID,
-                metadataByteCount: result.logicalMetadataByteCount
-            )
+            .durableAnchor(reason: pending.reason, frameID: currentEntry.frame.id)
         )
-        return PromotionCompletion(
-            entry: currentEntry,
-            effects: effects,
-            wroteDurableJPEG: result.wroteDurableJPEG,
-            metadataByteCount: result.logicalMetadataByteCount
-        )
+        return PromotionCompletion(entry: currentEntry, effects: effects)
     }
 
     private func checkpointDurableOnlyBoundaryIfNeeded(
@@ -879,13 +846,8 @@ actor HybridFrameRepository: FrameRepository {
 
         var effects = FrameRepositoryEffects.empty
         effects.timelineUpserts.append(active.entry)
-        if result.logicalMetadataByteCount > 0 {
-            effects.persistenceEvents.append(
-                .spanCheckpoint(
-                    frameID: active.entry.frame.id,
-                    metadataByteCount: result.logicalMetadataByteCount
-                )
-            )
+        if result.effect != .noOp {
+            effects.persistenceEvents.append(.spanCheckpoint(frameID: active.entry.frame.id))
         }
         return effects
     }

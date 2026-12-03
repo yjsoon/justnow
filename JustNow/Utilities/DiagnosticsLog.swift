@@ -6,6 +6,13 @@
 import CoreGraphics
 import Foundation
 
+/// Injectable diagnostics destination, so tests can capture log lines.
+protocol DiagnosticsLogSink: AnyObject {
+    func log(_ category: String, _ message: String)
+}
+
+extension DiagnosticsLog: DiagnosticsLogSink {}
+
 /// Pure formatting and rotation decisions for the diagnostics log.
 enum DiagnosticsLogFormat {
     /// Keeps the log plus its one rotated predecessor around 1 MB combined —

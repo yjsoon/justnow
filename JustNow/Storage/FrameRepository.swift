@@ -105,62 +105,14 @@ nonisolated enum HistoryStorageMode: Sendable, Equatable {
     }
 }
 
-/// Describes what a repository did for one accepted save request. The
-/// disposition is intentionally source-neutral so a future hybrid repository
-/// can report volatile frames, duplicate coalescing, and checkpoint writes
-/// without teaching `FrameBuffer` about its storage layout.
-nonisolated struct FrameRepositorySaveOutcome: Sendable, Equatable {
-    enum Disposition: Sendable, Equatable {
-        case durableFrame
-        case volatileFrame
-        case duplicateFrame
-        case spanCheckpoint
-        case pressureDrop
-    }
-
-    let disposition: Disposition
-    /// True only when this request wrote the supplied JPEG durably.
-    let wroteDurableJPEG: Bool
-    /// One entry per durable metadata transaction, expressed as its logical
-    /// payload size. An array keeps future compound/checkpoint writes visible.
-    let metadataWriteByteCounts: [Int]
-
-    static func durableFrame(
-        wroteDurableJPEG: Bool = true,
-        metadataByteCount: Int
-    ) -> Self {
-        Self(
-            disposition: .durableFrame,
-            wroteDurableJPEG: wroteDurableJPEG,
-            metadataWriteByteCounts: metadataByteCount > 0 ? [metadataByteCount] : []
-        )
-    }
-
-    static let volatileFrame = Self(
-        disposition: .volatileFrame,
-        wroteDurableJPEG: false,
-        metadataWriteByteCounts: []
-    )
-
-    static let duplicateFrame = Self(
-        disposition: .duplicateFrame,
-        wroteDurableJPEG: false,
-        metadataWriteByteCounts: []
-    )
-
-    static func spanCheckpoint(metadataByteCount: Int) -> Self {
-        Self(
-            disposition: .spanCheckpoint,
-            wroteDurableJPEG: false,
-            metadataWriteByteCounts: metadataByteCount > 0 ? [metadataByteCount] : []
-        )
-    }
-
-    static let pressureDrop = Self(
-        disposition: .pressureDrop,
-        wroteDurableJPEG: false,
-        metadataWriteByteCounts: []
-    )
+/// Describes what a repository did for one accepted save request, without
+/// teaching `FrameBuffer` about the repository's storage layout.
+nonisolated enum FrameRepositorySaveOutcome: Sendable, Equatable {
+    case durableFrame
+    case volatileFrame
+    case duplicateFrame
+    case spanCheckpoint
+    case pressureDrop
 }
 
 /// Why one physical JPEG became durable. Hybrid history uses every case except
@@ -183,15 +135,8 @@ nonisolated enum FrameRepositoryPersistenceEvent: Sendable, Equatable {
     case volatileAdmission
     case exactDuplicate
     case pressureDrop
-    case durableAnchor(
-        reason: FrameRepositoryDurableAnchorReason,
-        wroteDurableJPEG: Bool,
-        jpegData: Data?,
-        frameID: UUID,
-        displayID: UUID?,
-        metadataByteCount: Int
-    )
-    case spanCheckpoint(frameID: UUID, metadataByteCount: Int)
+    case durableAnchor(reason: FrameRepositoryDurableAnchorReason, frameID: UUID)
+    case spanCheckpoint(frameID: UUID)
 }
 
 /// Source-neutral changes which callers apply atomically to their in-memory
@@ -267,37 +212,18 @@ nonisolated enum DurablePersistenceEffect: Sendable, Equatable {
 }
 
 /// Canonical durable state after a promotion/checkpoint attempt. The effect
-/// and byte counts describe this call only: idempotent retries return `noOp`
-/// with zero writes, while an ambiguous committed call is surfaced once as
-/// `reconciledCommitted` with the write counts of the proven commit.
+/// describes this call only: idempotent retries return `noOp`, while an
+/// ambiguous committed call is surfaced once as `reconciledCommitted`.
 nonisolated struct DurablePersistenceResult: Sendable, Equatable {
     let effect: DurablePersistenceEffect
     let entry: TimelineEntry
     let wroteDurableJPEG: Bool
-    let logicalMetadataByteCount: Int
-}
-
-/// A count-once receipt for a JPEG that reached durable storage even though
-/// its promotion call failed before it could return a persistence result.
-/// The retry reuses the owned payload and therefore never emits this receipt
-/// again. Keeping the exact bytes lets the single instrumentation owner update
-/// both byte totals and its exact-comparison baseline.
-nonisolated struct DurableJPEGWriteReceipt: Sendable, Equatable {
-    /// Unique to the physical absent-to-present JPEG write. Copies of a
-    /// receipt retain this token so instrumentation can reject replay.
-    let writeToken: UUID
-    let frameID: UUID
-    let jpegData: Data
-    let displayID: UUID?
-
-    var byteCount: Int { jpegData.count }
 }
 
 /// Typed failure for a promotion call that retained a newly written JPEG but
-/// did not produce a successful metadata result. Callers consume
-/// `writeReceipt` once, then may retry the same absolute promotion safely.
+/// did not produce a successful metadata result. Callers may retry the same
+/// absolute promotion safely; the retry reuses the written payload.
 nonisolated struct DurablePromotionFailure: Error, Sendable, Equatable {
-    let writeReceipt: DurableJPEGWriteReceipt
     let underlyingDescription: String
 }
 
@@ -469,25 +395,15 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
         )
         switch result.mutation {
         case .inserted(let entry):
-            let metadataByteCount = FrameDatabase.logicalByteCount(for: entry)
             return FrameRepositorySaveResult(
                 mutation: .inserted(entry),
-                outcome: .durableFrame(
-                    metadataByteCount: metadataByteCount
-                ),
+                outcome: .durableFrame,
                 effects: FrameRepositoryEffects(
                     timelineUpserts: [entry],
                     invalidation: result.invalidation,
                     newlyDurableEntries: [entry],
                     persistenceEvents: [
-                        .durableAnchor(
-                            reason: .allDisk,
-                            wroteDurableJPEG: true,
-                            jpegData: jpegData,
-                            frameID: entry.frame.id,
-                            displayID: frame.displayID,
-                            metadataByteCount: metadataByteCount
-                        )
+                        .durableAnchor(reason: .allDisk, frameID: entry.frame.id)
                     ]
                 )
             )
@@ -498,18 +414,15 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
             ) else {
                 throw FrameStoreError.database("Extended durable span disappeared")
             }
-            let metadataByteCount = FrameDatabase.logicalByteCount(for: span)
             return FrameRepositorySaveResult(
                 mutation: .extended(span),
-                outcome: .spanCheckpoint(
-                    metadataByteCount: metadataByteCount
-                ),
+                outcome: .spanCheckpoint,
                 effects: FrameRepositoryEffects(
                     timelineUpserts: [entry],
                     invalidation: .none,
                     newlyDurableEntries: [],
                     persistenceEvents: [
-                        .spanCheckpoint(frameID: span.frameID, metadataByteCount: metadataByteCount)
+                        .spanCheckpoint(frameID: span.frameID)
                     ]
                 )
             )

@@ -4,6 +4,9 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+- Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.
+
 ## [1.5.8] - 2026-12-03
 
 ### Changed

@@ -503,8 +503,7 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             return DurablePersistenceResult(
                 effect: .inserted,
                 entry: committed,
-                wroteDurableJPEG: false,
-                logicalMetadataByteCount: Self.logicalByteCount(for: committed)
+                wroteDurableJPEG: false
             )
 
         case .checkpoint:
@@ -517,16 +516,14 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             return DurablePersistenceResult(
                 effect: .checkpointed,
                 entry: committed,
-                wroteDurableJPEG: false,
-                logicalMetadataByteCount: Self.logicalByteCount(for: committed.span)
+                wroteDurableJPEG: false
             )
 
         case .noOp(let committed):
             return DurablePersistenceResult(
                 effect: .noOp,
                 entry: committed,
-                wroteDurableJPEG: false,
-                logicalMetadataByteCount: 0
+                wroteDurableJPEG: false
             )
         }
     }
@@ -549,16 +546,14 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             return DurablePersistenceResult(
                 effect: .checkpointed,
                 entry: committed,
-                wroteDurableJPEG: false,
-                logicalMetadataByteCount: Self.logicalByteCount(for: committed.span)
+                wroteDurableJPEG: false
             )
 
         case .noOp(let committed):
             return DurablePersistenceResult(
                 effect: .noOp,
                 entry: committed,
-                wroteDurableJPEG: false,
-                logicalMetadataByteCount: 0
+                wroteDurableJPEG: false
             )
 
         case .insert:
@@ -1116,40 +1111,6 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             }
             return values
         }
-    }
-
-    static func logicalByteCount(for metadata: FrameMetadata) -> Int {
-        MemoryLayout<Double>.size
-            + MemoryLayout<UInt64>.size
-            + MemoryLayout<Int64>.size
-            + metadata.id.uuidString.utf8.count
-            + metadata.filename.utf8.count
-            + metadata.thumbnailFilename.utf8.count
-            + (metadata.displayID?.uuidString.utf8.count ?? 0)
-            + (metadata.displayName?.utf8.count ?? 0)
-    }
-
-    static func logicalByteCount(for span: TimelineSpan) -> Int {
-        MemoryLayout<Double>.size * 2
-            + MemoryLayout<Int64>.size
-            + span.id.uuidString.utf8.count
-            + span.frameID.uuidString.utf8.count
-            + span.sessionID.uuidString.utf8.count
-            + (span.displayID?.uuidString.utf8.count ?? 0)
-            + (span.displayName?.utf8.count ?? 0)
-    }
-
-    static func logicalByteCount(for entry: TimelineEntry) -> Int {
-        logicalByteCount(for: FrameMetadata(
-            id: entry.frame.id,
-            timestamp: entry.frame.timestamp,
-            hash: entry.frame.hash,
-            filename: "\(entry.frame.id.uuidString).jpg",
-            thumbnailFilename: "\(entry.frame.id.uuidString)_thumb.jpg",
-            fileSize: 0,
-            displayID: entry.frame.displayID,
-            displayName: entry.frame.displayName
-        )) + logicalByteCount(for: entry.span)
     }
 
     private func validateOrCreateSchema() throws {
