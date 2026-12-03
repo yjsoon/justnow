@@ -11,10 +11,33 @@
   },
   "releases": [
     {
+      "tag": "v1.5.9",
+      "version": "1.5.9",
+      "published_at": "2026-12-03",
+      "status": "Current public build",
+      "notes": [
+        "Update search results as you type instead of after a pause, so most searches show results in a few hundredths of a second. Searches with accented or non-Latin letters still wait for a pause in typing.",
+        "Open rewind faster with a long history: JustNow no longer rereads every saved frame each time it opens."
+      ]
+    },
+    {
+      "tag": "v1.5.8",
+      "version": "1.5.8",
+      "published_at": "2026-12-03",
+      "status": "Previous release",
+      "notes": [
+        "Ask macOS for Screen Recording permission the first time JustNow launches without it, so JustNow is already in the Screen & System Audio Recording list and you only turn it on. macOS 27.3 moves privacy settings towards choosing the requesting app from a list, which makes dragging an app in less dependable. Later launches without permission still show JustNow's own steps.",
+        "Dock the Screen Recording guide beside System Settings instead of over the app list, so it no longer covers the + button. It now leads with turning JustNow on, and still offers JustNow to drag in.",
+        "Remove the Search Diagnostics statistics from Settings → Capture and the text-grab debug preview from Settings → Rewind. Both were developer aids; search and text grab work as before.",
+        "Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.",
+        "Launch on macOS 15 again. Since 1.5.0, JustNow quit at launch on macOS 15 because it required a screenshot API that only exists on macOS 26 and later."
+      ]
+    },
+    {
       "tag": "v1.5.7",
       "version": "1.5.7",
       "published_at": "2026-11-07",
-      "status": "Current public build",
+      "status": "Previous release",
       "notes": [
         "Add a Privacy section to Settings → General with a link to the new privacy policy at justnow.tk.sg/privacy.",
         "Explain in Settings → General that macOS may show a privacy indicator while JustNow captures your screen, and that Pause Recording or quitting JustNow stops capture.",
