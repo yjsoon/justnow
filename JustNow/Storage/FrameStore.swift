@@ -406,7 +406,7 @@ actor FrameStore {
             )
         }
 
-        let writeReceipt: DurableJPEGWriteReceipt?
+        let wroteDurableJPEG: Bool
         if FrameStoreFile.exists(at: fullPath) {
             guard let existingData = try? FrameStoreFile.readRegularFile(at: fullPath),
                   existingData == jpegData else {
@@ -414,23 +414,14 @@ actor FrameStore {
                     "Promotion frame identity has different encoded bytes"
                 )
             }
-            writeReceipt = nil
+            wroteDurableJPEG = false
         } else {
             try jpegData.write(to: fullPath, options: .atomic)
-            let receipt = DurableJPEGWriteReceipt(
-                writeToken: UUID(),
-                frameID: entry.frame.id,
-                jpegData: jpegData,
-                displayID: entry.frame.displayID
-            )
-            writeReceipt = receipt
+            wroteDurableJPEG = true
             do {
                 try promotionPayloadDidWrite?(entry)
             } catch {
-                throw promotionFailureAfterJPEGWrite(
-                    error,
-                    receipt: receipt
-                )
+                throw DurablePromotionFailure(underlyingDescription: String(describing: error))
             }
         }
 
@@ -439,8 +430,7 @@ actor FrameStore {
             return DurablePersistenceResult(
                 effect: result.effect,
                 entry: result.entry,
-                wroteDurableJPEG: writeReceipt != nil,
-                logicalMetadataByteCount: result.logicalMetadataByteCount
+                wroteDurableJPEG: wroteDurableJPEG
             )
         } catch {
             if let reconciled = try? database.durableEntry(
@@ -450,22 +440,15 @@ actor FrameStore {
             durableEntry(reconciled, covers: entry),
             let committedBytes = try? FrameStoreFile.readRegularFile(at: fullPath),
             committedBytes == jpegData {
-                let metadataBytes = before == nil
-                    ? FrameDatabase.logicalByteCount(for: reconciled)
-                    : FrameDatabase.logicalByteCount(for: reconciled.span)
                 return DurablePersistenceResult(
                     effect: .reconciledCommitted,
                     entry: reconciled,
-                    wroteDurableJPEG: writeReceipt != nil,
-                    logicalMetadataByteCount: metadataBytes
+                    wroteDurableJPEG: wroteDurableJPEG
                 )
             }
             let mappedError = mapPromotionDatabaseError(error)
-            if let writeReceipt {
-                throw promotionFailureAfterJPEGWrite(
-                    mappedError,
-                    receipt: writeReceipt
-                )
+            if wroteDurableJPEG {
+                throw DurablePromotionFailure(underlyingDescription: String(describing: mappedError))
             }
             throw mappedError
         }
@@ -496,8 +479,7 @@ actor FrameStore {
                 return DurablePersistenceResult(
                     effect: .reconciledCommitted,
                     entry: reconciled,
-                    wroteDurableJPEG: false,
-                    logicalMetadataByteCount: FrameDatabase.logicalByteCount(for: reconciled.span)
+                    wroteDurableJPEG: false
                 )
             }
             throw mapPromotionDatabaseError(error)
@@ -558,16 +540,6 @@ actor FrameStore {
             && committed.span.observedThroughAt.timeIntervalSince1970
                 >= requested.observedThroughAt.timeIntervalSince1970
             && committed.span.observationCount >= requested.observationCount
-    }
-
-    private func promotionFailureAfterJPEGWrite(
-        _ error: Error,
-        receipt: DurableJPEGWriteReceipt
-    ) -> DurablePromotionFailure {
-        DurablePromotionFailure(
-            writeReceipt: receipt,
-            underlyingDescription: String(describing: error)
-        )
     }
 
     private func mapPromotionDatabaseError(_ error: Error) -> FrameStoreError {

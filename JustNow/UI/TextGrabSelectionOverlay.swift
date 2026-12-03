@@ -6,15 +6,6 @@
 import AppKit
 import SwiftUI
 
-struct TextGrabDebugSnapshot {
-    let image: CGImage
-    let cropRect: CGRect
-
-    var pixelSize: CGSize {
-        CGSize(width: image.width, height: image.height)
-    }
-}
-
 enum TextGrabBannerState: Equatable {
     case hint
     case processing
@@ -151,9 +142,7 @@ struct TextGrabSelectionOverlay: View {
     let image: CGImage
     let viewModel: OverlayViewModel
     let soundEnabled: Bool
-    let debugCaptureEnabled: Bool
     @Binding var bannerState: TextGrabBannerState
-    @Binding var debugSnapshot: TextGrabDebugSnapshot?
     @AppStorage(AppStorageKey.rewindDragAction) private var rewindDragActionRaw: String = AppStorageDefault.rewindDragAction
 
     @State private var selectionRect: CGRect?
@@ -229,7 +218,6 @@ struct TextGrabSelectionOverlay: View {
             isCurrentDragCancelled = false
             pointerLocation = nil
             displayedImageRectSnapshot = .zero
-            debugSnapshot = nil
             bannerState = .hint
             releaseScreenshotCursor()
         }
@@ -328,7 +316,6 @@ struct TextGrabSelectionOverlay: View {
             imageSize: CGSize(width: image.width, height: image.height)
         ), let croppedImage = image.cropping(to: cropRect) else {
             self.selectionRect = nil
-            debugSnapshot = nil
             updateBanner(.failed, resetAfter: .seconds(2.4))
             return
         }
@@ -336,11 +323,6 @@ struct TextGrabSelectionOverlay: View {
         selectionTask?.cancel()
         isProcessing = true
         updateScreenshotCursor(isInsideImage: false, isEnabled: false)
-        if debugCaptureEnabled {
-            debugSnapshot = TextGrabDebugSnapshot(image: croppedImage, cropRect: cropRect)
-        } else {
-            debugSnapshot = nil
-        }
         updateBanner(.processing)
 
         selectionTask = Task {
@@ -465,7 +447,6 @@ struct TextGrabSelectionOverlay: View {
         bannerResetTask = nil
         selectionRect = nil
         isProcessing = false
-        debugSnapshot = nil
         updateBanner(.hint)
         reevaluateCursor(displayedImageRect: displayedImageRectSnapshot)
     }
@@ -519,51 +500,6 @@ struct TextGrabToast: View {
                     .stroke(Color.white.opacity(0.08), lineWidth: 1)
             )
         }
-    }
-}
-
-struct TextGrabDebugPreview: View {
-    let snapshot: TextGrabDebugSnapshot
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Text-grab debug")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-
-            Image(nsImage: imageFromCGImage(snapshot.image))
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: 220, maxHeight: 140)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                }
-
-            Text(debugMetadata)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.72))
-                .lineLimit(2)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black.opacity(0.58))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                )
-        )
-    }
-
-    private var debugMetadata: String {
-        let size = snapshot.pixelSize
-        return """
-        OCR input \(Int(size.width))×\(Int(size.height)) px
-        crop \(Int(snapshot.cropRect.minX)),\(Int(snapshot.cropRect.minY))
-        """
     }
 }
 

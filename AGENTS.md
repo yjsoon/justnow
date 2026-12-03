@@ -33,5 +33,5 @@ Prefer simple, forward-moving implementations while preserving users' settings a
 ## Task references
 
 - Build, test, install, and TCC troubleshooting: [local development](Docs/local-development.md).
-- Official artifacts and publication: [release and distribution](Docs/release-and-distribution.md). Stable releases are tag-triggered in CI; workflows under `.github/archived-workflows/` are historical only.
+- Official artifacts and publication: [release and distribution](Docs/release-and-distribution.md). Stable releases are tag-triggered in CI.
 - Website generation, preview and deployment: [site and updates](Docs/site-and-updates.md), [Cloudflare Pages](Docs/cloudflare-pages.md).

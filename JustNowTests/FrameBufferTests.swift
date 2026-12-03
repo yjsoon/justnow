@@ -13,7 +13,7 @@ private enum FrameRepositoryProbeError: Error {
 
 @MainActor
 final class FrameBufferTests: XCTestCase {
-    private final class InMemoryCaptureMetricsLog: CaptureInstrumentationLogSink {
+    private final class InMemoryDiagnosticsLog: DiagnosticsLogSink {
         private(set) var entries: [(category: String, message: String)] = []
 
         func log(_ category: String, _ message: String) {
@@ -35,7 +35,7 @@ final class FrameBufferTests: XCTestCase {
     }
 
     private func makeBuffer(
-        diagnosticsLog: CaptureInstrumentationLogSink? = nil
+        diagnosticsLog: DiagnosticsLogSink? = nil
     ) async throws -> FrameBuffer {
         let buffer = try await FrameBuffer(
             retentionPolicy: .default24Hours,
@@ -302,13 +302,8 @@ final class FrameBufferTests: XCTestCase {
         let entries = buffer.getTimelineEntries()
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries.first?.span.observationCount, 2)
-        let metrics = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(metrics.encodedFrames, 2)
-        XCTAssertEqual(metrics.durableRepositorySaves, 1)
-        XCTAssertEqual(metrics.firstAnchorRepositorySaves, 1)
-        XCTAssertEqual(metrics.volatileRepositorySaves, 0)
-        XCTAssertEqual(metrics.duplicateRepositorySaves, 1)
         let statistics = await buffer.storageStatistics()
+        XCTAssertEqual(statistics.durableFrameCount, 1)
         XCTAssertGreaterThan(statistics.durableJPEGPayloadBytes, 0)
         XCTAssertEqual(statistics.volatileObservationCount, 2)
     }
@@ -349,17 +344,6 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(secondImage, timestamp: base.addingTimeInterval(0.5), display: nil)
         await buffer.addFrameSync(secondImage, timestamp: base.addingTimeInterval(0.75), display: nil)
 
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.encodedFrames, 3)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.logicalDurableJPEGEventBytes, Int64(firstJPEG.count))
-        XCTAssertGreaterThan(snapshot.logicalMetadataEventBytes, 0)
-        XCTAssertEqual(snapshot.metadataTransactions, 1)
-        XCTAssertEqual(snapshot.durableRepositorySaves, 1)
-        XCTAssertEqual(snapshot.firstAnchorRepositorySaves, 1)
-        XCTAssertEqual(snapshot.volatileRepositorySaves, 1)
-        XCTAssertEqual(snapshot.duplicateRepositorySaves, 1)
-        XCTAssertEqual(snapshot.repositoryExactDuplicateFrames, 1)
         let durableMutationCalls = await durable.capturedMutationCallCounts()
         XCTAssertEqual(durableMutationCalls.promoteVolatileEntry, 1)
         XCTAssertEqual(durableMutationCalls.checkpointPromotedSpan, 0)
@@ -385,7 +369,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(statistics.volatileObservationCount, 2)
     }
 
-    func testHybridExactMetricsDoNotCompareAgainstOlderDurablePayload() async throws {
+    func testHybridDoesNotCoalesceWithOlderNonActivePayload() async throws {
         let image = try makeStructuredImage(seed: 703)
         let a = Data([1])
         let b = Data([2])
@@ -409,10 +393,8 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(image, timestamp: base.addingTimeInterval(0.5), display: nil)
         await buffer.addFrameSync(image, timestamp: base.addingTimeInterval(0.75), display: nil)
 
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.exactComparisonBaselineAvailableFrames, 2)
-        XCTAssertEqual(snapshot.repositoryExactDuplicateFrames, 0)
-        XCTAssertEqual(snapshot.duplicateRepositorySaves, 0)
+        // A→B→A: the third capture matches an older payload, not the active
+        // one, so it must start a new span instead of extending the first.
         XCTAssertEqual(buffer.getTimelineEntries().count, 3)
     }
 
@@ -501,7 +483,7 @@ final class FrameBufferTests: XCTestCase {
                 hasCachedText: { _ in false },
                 indexFrame: { frame in
                     await gate.waitForRelease()
-                    return OCRIndexedFrame(frame: frame, text: "indexed", duration: 0, indexLag: 0)
+                    return OCRIndexedFrame(frame: frame, text: "indexed")
                 }
             )
         )
@@ -591,9 +573,10 @@ final class FrameBufferTests: XCTestCase {
 
         let hybridFinal = await hybrid.textCache.mutationTransactionCountForTesting()
         XCTAssertEqual(hybridFinal, hybridBaseline)
-        let metrics = hybrid.captureInstrumentationSnapshot()
-        XCTAssertEqual(metrics.ordinaryAnchorRepositorySaves, 1)
-        XCTAssertEqual(metrics.spanCheckpointRepositorySaves, 1)
+        // First anchor plus the ordinary-interval promotion; the 35 s capture
+        // checkpoints that promoted span rather than adding another frame.
+        let statistics = await hybrid.storageStatistics()
+        XCTAssertEqual(statistics.durableFrameCount, 2)
     }
 
     func testHybridCheckpointAdvancesExistingTextCacheTimestampOnce() async throws {
@@ -677,7 +660,7 @@ final class FrameBufferTests: XCTestCase {
 
     // Also witnesses HybridFrameRepository's non-termination close retrying a
     // pending first anchor (see Docs/testing-policy.md).
-    func testHybridPostJPEGFailureIsCountedOnceAndPublishedByLaterSessionClose() async throws {
+    func testHybridPostJPEGFailureIsPublishedByLaterSessionCloseWithoutRewritingPayload() async throws {
         let image = try makeStructuredImage(seed: 710)
         let jpeg = try XCTUnwrap(ImageEncoder.jpegData(from: image, quality: 0.8))
         let store = try FrameStore(
@@ -700,18 +683,20 @@ final class FrameBufferTests: XCTestCase {
 
         await buffer.addFrameSync(image, timestamp: base, display: nil)
         XCTAssertTrue(buffer.getTimelineEntries().isEmpty)
-        var metrics = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(metrics.persistedFrames, 1)
-        XCTAssertEqual(metrics.durableRepositorySaves, 0)
+        let framesDirectory = directory.appendingPathComponent("frames", isDirectory: true)
+        func jpegFiles() throws -> [URL] {
+            try FileManager.default.contentsOfDirectory(at: framesDirectory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "jpg" && !$0.lastPathComponent.hasSuffix("_thumb.jpg") }
+        }
+        let orphanedPayloads = try jpegFiles()
+        XCTAssertEqual(orphanedPayloads.count, 1)
 
         try await buffer.endCaptureSession(reason: .sleep)
 
         XCTAssertEqual(buffer.getTimelineEntries().count, 1)
-        metrics = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(metrics.persistedFrames, 1)
-        XCTAssertEqual(metrics.durableRepositorySaves, 1)
-        XCTAssertEqual(metrics.firstAnchorRepositorySaves, 1)
-        XCTAssertEqual(metrics.metadataTransactions, 1)
+        XCTAssertEqual(try jpegFiles(), orphanedPayloads, "The retry must reuse the written payload")
+        let statistics = await buffer.storageStatistics()
+        XCTAssertEqual(statistics.durableFrameCount, 1)
     }
 
     func testHybridPruneFailureLeavesFrameBufferTimelineAndRAMResolvable() async throws {
@@ -838,7 +823,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(ocrImageRequests, [second.id, second.id])
     }
 
-    func testCaptureEncodesOnceOffMainAndReportsRepositoryOutcomeExactlyOnce() async throws {
+    func testCaptureEncodesOnceOffMainAndSavesTheEncodedPayload() async throws {
         let image = try makeStructuredImage(seed: 8)
         let exactJPEG = Data([0xFF, 0xD8, 0x4A, 0x4E, 0xFF, 0xD9])
         let encoderProbe = JPEGEncoderProbe(data: exactJPEG)
@@ -846,7 +831,7 @@ final class FrameBufferTests: XCTestCase {
             frames: [],
             image: image,
             exportedURL: directory.appendingPathComponent("unused.jpg"),
-            saveOutcome: .durableFrame(metadataByteCount: 37)
+            saveOutcome: .durableFrame
         )
         let buffer = try await FrameBuffer(
             retentionPolicy: .default24Hours,
@@ -869,20 +854,9 @@ final class FrameBufferTests: XCTestCase {
         let save = try XCTUnwrap(saves.only)
         XCTAssertEqual(save.jpegData, exactJPEG)
         XCTAssertEqual(buffer.getFrames().map(\.id), [save.frame.id])
-
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.encodedFrames, 1)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.logicalDurableJPEGEventBytes, Int64(exactJPEG.count))
-        XCTAssertEqual(snapshot.logicalMetadataEventBytes, 37)
-        XCTAssertEqual(snapshot.metadataTransactions, 1)
-        XCTAssertEqual(snapshot.durableRepositorySaves, 1)
-        XCTAssertEqual(snapshot.volatileRepositorySaves, 0)
-        XCTAssertEqual(snapshot.duplicateRepositorySaves, 0)
-        XCTAssertEqual(snapshot.spanCheckpointRepositorySaves, 0)
     }
 
-    func testExactExtensionAdvancesCadenceWithoutAThirdEncodeOrMetadataWrite() async throws {
+    func testExactExtensionAdvancesCadenceWithoutAThirdEncode() async throws {
         let firstImage = try makeStructuredImage(seed: 81)
         let changedImage = try makeStructuredImage(seed: 82)
         let exactJPEG = Data([0xFF, 0xD8, 0x11, 0xFF, 0xD9])
@@ -892,7 +866,7 @@ final class FrameBufferTests: XCTestCase {
             frames: [],
             image: firstImage,
             exportedURL: directory.appendingPathComponent("unused.jpg"),
-            saveOutcome: .durableFrame(metadataByteCount: 37),
+            saveOutcome: .durableFrame,
             coalesceExactJPEG: true
         )
         let buffer = try await FrameBuffer(
@@ -924,13 +898,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(saves.count, 2)
         XCTAssertEqual(buffer.frameCount, 1)
         XCTAssertEqual(buffer.getTimelineEntries().first?.span.observationCount, 2)
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.capturedFrames, 3)
-        XCTAssertEqual(snapshot.encodedFrames, 2)
-        XCTAssertEqual(snapshot.metadataTransactions, 2)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.spanCheckpointRepositorySaves, 1)
-        XCTAssertEqual(snapshot.logicalDurableJPEGEventBytes, Int64(exactJPEG.count))
     }
 
     func testFirstOCRWriteAfterSpanExtensionUsesCurrentLogicalTimestampForSinceSearch() async throws {
@@ -1217,7 +1184,7 @@ final class FrameBufferTests: XCTestCase {
     }
 
     func testSearchLayoutDiagnosticsDistinguishCacheHitAndInvalidationWithoutContent() async throws {
-        let diagnostics = InMemoryCaptureMetricsLog()
+        let diagnostics = InMemoryDiagnosticsLog()
         let buffer = try await makeBuffer(diagnosticsLog: diagnostics)
         await buffer.addFrameSync(try makeStructuredImage(seed: 216), timestamp: Date(), display: nil)
         let frame = try XCTUnwrap(buffer.getFrames().first)
@@ -1244,7 +1211,7 @@ final class FrameBufferTests: XCTestCase {
         }
     }
 
-    func testSuspendedSaveCrossingClearIsPrunedAndRetriedInFreshEpoch() async throws {
+    func testSuspendedSaveCrossingClearIsPrunedAndRetried() async throws {
         let image = try makeStructuredImage(seed: 9)
         let exactJPEG = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
         let encoderProbe = JPEGEncoderProbe(data: exactJPEG)
@@ -1252,7 +1219,7 @@ final class FrameBufferTests: XCTestCase {
             frames: [],
             image: image,
             exportedURL: directory.appendingPathComponent("unused.jpg"),
-            saveOutcome: .durableFrame(metadataByteCount: 19),
+            saveOutcome: .durableFrame,
             suspendFirstSave: true
         )
         let buffer = try await FrameBuffer(
@@ -1285,13 +1252,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertTrue(prunedFrameIDs.isEmpty)
         XCTAssertEqual(buffer.getFrames().map(\.id), [saves[1].frame.id])
         XCTAssertEqual(clearInvocationCount, 1)
-
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.epoch, 1)
-        XCTAssertEqual(snapshot.encodedFrames, 1)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.durableRepositorySaves, 1)
-        XCTAssertEqual(snapshot.metadataTransactions, 1)
     }
 
     func testEndingSessionWaitsForAcceptedSaveBeforeClosingRepositorySession() async throws {
@@ -1863,7 +1823,17 @@ final class FrameBufferTests: XCTestCase {
     /// of a static solid screen was stored. They must dedupe like any other
     /// identical frame within the minimum spacing window.
     func testIdenticalUniformFramesWithinSpacingAreDeduplicated() async throws {
-        let buffer = try await makeBuffer()
+        let encoderProbe = JPEGEncoderProbe(data: Data([0xFF, 0xD8, 0x28, 0xFF, 0xD9]))
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .allDisk,
+            jpegEncoder: FrameJPEGEncoder { image, quality in
+                encoderProbe.encode(image: image, quality: quality)
+            }
+        )
+        try await buffer.beginCaptureSession(at: Date(timeIntervalSince1970: 0))
         let uniform = try XCTUnwrap(TestImageFactory.makeSolidImage(width: 32, height: 32, level: 40))
         let base = Date()
 
@@ -1871,14 +1841,14 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(uniform, timestamp: base.addingTimeInterval(0.1), display: nil)
 
         XCTAssertEqual(buffer.frameCount, 1)
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.capturedFrames, 2)
-        XCTAssertEqual(snapshot.encodedFrames, 1, "Span persistence must not increase pHash cadence")
+        XCTAssertEqual(
+            encoderProbe.observation().invocationCount, 1,
+            "Span persistence must not increase pHash cadence"
+        )
     }
 
-    /// Identical frames beyond the minimum spacing extend one durable span;
-    /// instrumentation observes that persistence without changing dedupe.
-    func testInstrumentationObservesExistingPersistenceWithoutChangingDedupe() async throws {
+    /// Identical frames beyond the minimum spacing extend one durable span.
+    func testIdenticalFramesBeyondSpacingExtendOneDurableSpan() async throws {
         let buffer = try await makeBuffer()
         let uniform = try XCTUnwrap(TestImageFactory.makeSolidImage(width: 32, height: 32, level: 40))
         let base = Date()
@@ -1887,44 +1857,11 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(uniform, timestamp: base.addingTimeInterval(1), display: nil)
         await buffer.flushCaches()
 
-        let snapshot = buffer.captureInstrumentationSnapshot()
         XCTAssertEqual(buffer.frameCount, 1)
-        XCTAssertEqual(snapshot.capturedFrames, 2)
-        XCTAssertEqual(snapshot.encodedFrames, 2)
-        XCTAssertEqual(snapshot.persistedFrames, 1)
-        XCTAssertEqual(snapshot.durableRepositorySaves, 1)
-        XCTAssertEqual(snapshot.spanCheckpointRepositorySaves, 1)
-        XCTAssertEqual(snapshot.exactComparisonEligibleFrames, 2)
-        XCTAssertEqual(snapshot.exactComparisonBaselineAvailableFrames, 1)
-        XCTAssertEqual(snapshot.exactComparisonSkippedFrames, 0)
-        XCTAssertEqual(snapshot.perceptuallyEqualFrames, 1)
-        XCTAssertEqual(snapshot.repositoryExactDuplicateFrames, 1)
-        XCTAssertEqual(snapshot.logicalDurableJPEGEventBytes, Int64(snapshot.largestEncodedJPEGBytes))
-        XCTAssertEqual(snapshot.metadataTransactions, 2)
-        XCTAssertGreaterThan(snapshot.logicalMetadataEventBytes, 0)
-        XCTAssertGreaterThanOrEqual(snapshot.maximumIngestQueueDepth, 1)
         let statistics = await buffer.storageStatistics()
         XCTAssertEqual(statistics.frameCount, 1)
         XCTAssertEqual(statistics.timelineSpanCount, 1)
         XCTAssertEqual(statistics.observationCount, 2)
-    }
-
-    func testCaptureFlushEmitsOneAggregateCaptureMetricsLine() async throws {
-        let diagnosticsLog = InMemoryCaptureMetricsLog()
-        let buffer = try await makeBuffer(diagnosticsLog: diagnosticsLog)
-        let image = try makeStructuredImage(seed: 1)
-
-        await buffer.addFrameSync(image, timestamp: Date(), display: nil)
-        await buffer.flushCaches()
-
-        XCTAssertEqual(diagnosticsLog.entries.count, 1)
-        let entry = try XCTUnwrap(diagnosticsLog.entries.first)
-        XCTAssertEqual(entry.category, "CaptureMetrics")
-        XCTAssertTrue(entry.message.contains("captured=1"))
-        XCTAssertTrue(entry.message.contains("encoded=1"))
-        XCTAssertTrue(entry.message.contains("durableJPEGEvents=1"))
-        XCTAssertTrue(entry.message.contains("logicalJPEGEventBytes="))
-        XCTAssertFalse(entry.message.contains("TestImageFactory"))
     }
 
     func testVisuallyDistinctFramesWithinSpacingAreBothStored() async throws {
@@ -2445,25 +2382,18 @@ final class FrameBufferTests: XCTestCase {
         await buffer.flushCaches()
 
         let frames = buffer.getFrames()
-        XCTAssertFalse(frames.isEmpty)
-        XCTAssertLessThanOrEqual(frames.count, 20)
-
-        let timestamps = frames.map(\.timestamp)
-        XCTAssertEqual(timestamps, timestamps.sorted(), "Frames must stay chronologically ordered")
         for frame in frames {
             XCTAssertTrue(buffer.containsFrame(id: frame.id))
         }
-
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.capturedFrames, 20)
-        XCTAssertEqual(snapshot.maximumPreTrimIngestQueueDepth, 7)
-        XCTAssertEqual(snapshot.maximumIngestQueueDepth, 6)
-        XCTAssertEqual(snapshot.droppedAsyncIngests, 14)
-        XCTAssertEqual(snapshot.droppedAsyncIngestsForBacklogLimit, 14)
-        XCTAssertEqual(snapshot.droppedAsyncIngestsForSyncPriority, 0)
+        // The 20 captures queue before ingest runs, so the six-entry backlog
+        // keeps only the newest six, in chronological order.
+        XCTAssertEqual(
+            frames.map(\.timestamp),
+            (14..<20).map { base.addingTimeInterval(Double($0)) }
+        )
     }
 
-    func testSyncIngestPriorityRecordsDiscardedAsyncBacklog() async throws {
+    func testSyncIngestPriorityDiscardsQueuedAsyncBacklog() async throws {
         let buffer = try await makeBuffer()
         let image = try makeStructuredImage(seed: 1)
         let base = Date()
@@ -2474,12 +2404,11 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(image, timestamp: base.addingTimeInterval(10), display: nil)
         await buffer.flushCaches()
 
-        let snapshot = buffer.captureInstrumentationSnapshot()
-        XCTAssertEqual(snapshot.maximumPreTrimIngestQueueDepth, 6)
-        XCTAssertEqual(snapshot.maximumIngestQueueDepth, 6)
-        XCTAssertEqual(snapshot.droppedAsyncIngests, 6)
-        XCTAssertEqual(snapshot.droppedAsyncIngestsForSyncPriority, 6)
-        XCTAssertEqual(snapshot.droppedAsyncIngestsForBacklogLimit, 0)
+        // Had the queued async captures run, the span would start at `base`
+        // and the sync capture would only extend it.
+        let entries = buffer.getTimelineEntries()
+        XCTAssertEqual(entries.map(\.span.startedAt), [base.addingTimeInterval(10)])
+        XCTAssertEqual(entries.map(\.span.observationCount), [1])
     }
 
     /// A corrupt frame database starts the buffer empty; the init-time text-cache
@@ -2952,11 +2881,11 @@ private actor FrameRepositoryProbe: FrameRepository {
             var effects = FrameRepositoryEffects.empty
             effects.timelineUpserts = [extendedEntry]
             effects.persistenceEvents = [
-                .spanCheckpoint(frameID: extended.frameID, metadataByteCount: 8)
+                .spanCheckpoint(frameID: extended.frameID)
             ]
             return FrameRepositorySaveResult(
                 mutation: .extended(extended),
-                outcome: .spanCheckpoint(metadataByteCount: 8),
+                outcome: .spanCheckpoint,
                 effects: effects
             )
         }
@@ -2980,7 +2909,7 @@ private actor FrameRepositoryProbe: FrameRepository {
         return FrameRepositorySaveResult(
             mutation: .inserted(entry),
             outcome: saveOutcome,
-            effects: Self.insertionEffects(for: entry, outcome: saveOutcome, jpegData: jpegData)
+            effects: Self.insertionEffects(for: entry, outcome: saveOutcome)
         )
     }
 
@@ -2988,23 +2917,15 @@ private actor FrameRepositoryProbe: FrameRepository {
     /// insertion, so FrameBuffer exercises its real effects path.
     private static func insertionEffects(
         for entry: TimelineEntry,
-        outcome: FrameRepositorySaveOutcome,
-        jpegData: Data
+        outcome: FrameRepositorySaveOutcome
     ) -> FrameRepositoryEffects {
         var effects = FrameRepositoryEffects.empty
         effects.timelineUpserts = [entry]
-        switch outcome.disposition {
+        switch outcome {
         case .durableFrame:
             effects.newlyDurableEntries = [entry]
             effects.persistenceEvents = [
-                .durableAnchor(
-                    reason: .allDisk,
-                    wroteDurableJPEG: outcome.wroteDurableJPEG,
-                    jpegData: outcome.wroteDurableJPEG ? jpegData : nil,
-                    frameID: entry.frame.id,
-                    displayID: entry.span.displayID,
-                    metadataByteCount: outcome.metadataWriteByteCounts.reduce(0, +)
-                )
+                .durableAnchor(reason: .allDisk, frameID: entry.frame.id)
             ]
         case .volatileFrame:
             effects.persistenceEvents = [.volatileAdmission]

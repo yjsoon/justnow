@@ -74,9 +74,7 @@ final class FrameRepositoryTests: XCTestCase {
             return XCTFail("Expected an inserted timeline entry")
         }
         XCTAssertEqual(inserted, timeline.first)
-        XCTAssertEqual(result.outcome.disposition, .durableFrame)
-        XCTAssertTrue(result.outcome.wroteDurableJPEG)
-        XCTAssertEqual(result.outcome.metadataWriteByteCounts.count, 1)
+        XCTAssertEqual(result.outcome, .durableFrame)
     }
 
     func testDiskRepositoryMemoryPressureIsANoOpAndPreservesDurableHistory() async throws {
@@ -177,7 +175,6 @@ final class FrameRepositoryTests: XCTestCase {
 
         XCTAssertEqual(result.effect, .inserted)
         XCTAssertTrue(result.wroteDurableJPEG)
-        XCTAssertGreaterThan(result.logicalMetadataByteCount, 0)
         XCTAssertEqual(result.entry, entry)
         let durable = try await repository.durableEntry(
             frameID: entry.frame.id,
@@ -212,7 +209,6 @@ final class FrameRepositoryTests: XCTestCase {
         let retry = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
         XCTAssertEqual(retry.effect, .noOp)
         XCTAssertFalse(retry.wroteDurableJPEG)
-        XCTAssertEqual(retry.logicalMetadataByteCount, 0)
 
         let advanced = replacingSpan(
             in: entry,
@@ -225,7 +221,6 @@ final class FrameRepositoryTests: XCTestCase {
         )
         XCTAssertEqual(reconciliation.effect, .checkpointed)
         XCTAssertFalse(reconciliation.wroteDurableJPEG)
-        XCTAssertGreaterThan(reconciliation.logicalMetadataByteCount, 0)
 
         let olderRetry = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
         XCTAssertEqual(olderRetry.effect, .noOp)
@@ -381,11 +376,9 @@ final class FrameRepositoryTests: XCTestCase {
         let checkpoint = try await repository.checkpointPromotedSpan(advanced)
         XCTAssertEqual(checkpoint.effect, .checkpointed)
         XCTAssertFalse(checkpoint.wroteDurableJPEG)
-        XCTAssertGreaterThan(checkpoint.logicalMetadataByteCount, 0)
 
         let equal = try await repository.checkpointPromotedSpan(advanced)
         XCTAssertEqual(equal.effect, .noOp)
-        XCTAssertEqual(equal.logicalMetadataByteCount, 0)
 
         let older = replacingSpan(
             in: entry,
@@ -463,7 +456,6 @@ final class FrameRepositoryTests: XCTestCase {
         )
         XCTAssertEqual(equalRenameResult.effect, .noOp)
         XCTAssertEqual(equalRenameResult.entry.span.displayName, "Original Name")
-        XCTAssertEqual(equalRenameResult.logicalMetadataByteCount, 0)
 
         let advancingPromotion = replacingSpanDisplayName(
             in: replacingSpan(
@@ -480,7 +472,6 @@ final class FrameRepositoryTests: XCTestCase {
         XCTAssertEqual(promotedRename.effect, .checkpointed)
         XCTAssertEqual(promotedRename.entry.span.displayName, "Latest Display")
         XCTAssertFalse(promotedRename.wroteDurableJPEG)
-        XCTAssertGreaterThan(promotedRename.logicalMetadataByteCount, 0)
 
         let equalOldName = replacingSpanDisplayName(
             in: advancingPromotion,
@@ -521,7 +512,6 @@ final class FrameRepositoryTests: XCTestCase {
     // Also witnesses the durable row written when a hybrid session close retries a
     // post-JPEG promotion failure (see Docs/testing-policy.md).
     func testPromotionRetriesAfterPostPayloadPreDatabaseFailureWithoutPhantomTimeline() async throws {
-        let instrumentation = CapturePersistenceInstrumentation()
         let store = try FrameStore(
             directory: directory,
             promotionPayloadDidWrite: { _ in throw DurablePersistenceTestError.injected }
@@ -534,23 +524,14 @@ final class FrameRepositoryTests: XCTestCase {
             displayID: UUID()
         )
         let jpegData = Data(repeating: 6, count: 18)
-        var writeReceipts: [DurableJPEGWriteReceipt] = []
-
         do {
             _ = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
             XCTFail("Expected the injected post-payload failure")
         } catch let failure as DurablePromotionFailure {
-            writeReceipts.append(failure.writeReceipt)
-            instrumentation.recordPersistedJPEG(receipt: failure.writeReceipt)
             XCTAssertFalse(failure.underlyingDescription.isEmpty)
         } catch {
             XCTFail("Unexpected promotion error: \(error)")
         }
-        XCTAssertEqual(writeReceipts.count, 1)
-        XCTAssertEqual(writeReceipts[0].frameID, entry.frame.id)
-        XCTAssertEqual(writeReceipts[0].jpegData, jpegData)
-        XCTAssertEqual(writeReceipts[0].byteCount, jpegData.count)
-        XCTAssertEqual(writeReceipts[0].displayID, entry.frame.displayID)
         let durable = try await repository.durableEntry(
             frameID: entry.frame.id,
             spanID: entry.span.id
@@ -563,13 +544,7 @@ final class FrameRepositoryTests: XCTestCase {
         let retry = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
         XCTAssertEqual(retry.effect, .inserted)
         XCTAssertFalse(retry.wroteDurableJPEG, "Retry must reuse the exact owned orphan")
-        XCTAssertGreaterThan(retry.logicalMetadataByteCount, 0)
         XCTAssertEqual(retry.entry, entry)
-        instrumentation.recordMetadataWrite(byteCount: retry.logicalMetadataByteCount)
-        let instrumentationSnapshot = instrumentation.currentSnapshot()
-        XCTAssertEqual(instrumentationSnapshot.persistedFrames, 1)
-        XCTAssertEqual(instrumentationSnapshot.logicalDurableJPEGEventBytes, Int64(jpegData.count))
-        XCTAssertEqual(instrumentationSnapshot.metadataTransactions, 1)
         let timeline = await repository.orderedTimeline()
         XCTAssertEqual(timeline, [entry])
     }
@@ -629,9 +604,7 @@ final class FrameRepositoryTests: XCTestCase {
             _ = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
             XCTFail("Expected the injected database transaction failure")
         } catch let failure as DurablePromotionFailure {
-            XCTAssertEqual(failure.writeReceipt.frameID, entry.frame.id)
-            XCTAssertEqual(failure.writeReceipt.jpegData, jpegData)
-            XCTAssertEqual(failure.writeReceipt.displayID, entry.frame.displayID)
+            XCTAssertFalse(failure.underlyingDescription.isEmpty)
         }
         let durable = try await repository.durableEntry(
             frameID: entry.frame.id,
@@ -666,11 +639,9 @@ final class FrameRepositoryTests: XCTestCase {
         let promoted = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
         XCTAssertEqual(promoted.effect, .reconciledCommitted)
         XCTAssertTrue(promoted.wroteDurableJPEG)
-        XCTAssertGreaterThan(promoted.logicalMetadataByteCount, 0)
         let promotionRetry = try await repository.promoteVolatileEntry(entry, jpegData: jpegData)
         XCTAssertEqual(promotionRetry.effect, .noOp)
         XCTAssertFalse(promotionRetry.wroteDurableJPEG)
-        XCTAssertEqual(promotionRetry.logicalMetadataByteCount, 0)
 
         let renamed = replacingSpanDisplayName(
             in: replacingSpan(
@@ -683,7 +654,6 @@ final class FrameRepositoryTests: XCTestCase {
         let checkpoint = try await repository.checkpointPromotedSpan(renamed)
         XCTAssertEqual(checkpoint.effect, .reconciledCommitted)
         XCTAssertFalse(checkpoint.wroteDurableJPEG)
-        XCTAssertGreaterThan(checkpoint.logicalMetadataByteCount, 0)
         XCTAssertEqual(checkpoint.entry.span.displayName, "Renamed Display")
         let equalOldName = TimelineSpan(
             id: renamed.id,
@@ -697,7 +667,6 @@ final class FrameRepositoryTests: XCTestCase {
         )
         let checkpointRetry = try await repository.checkpointPromotedSpan(equalOldName)
         XCTAssertEqual(checkpointRetry.effect, .noOp)
-        XCTAssertEqual(checkpointRetry.logicalMetadataByteCount, 0)
         XCTAssertEqual(checkpointRetry.entry.span, renamed)
     }
 

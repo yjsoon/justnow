@@ -16,12 +16,7 @@ final class OCRIndexingWorkerTests: XCTestCase {
                     let shouldIndex = await probe.recordIndexAttempt(frameID: frameID)
                     guard shouldIndex else { return nil }
 
-                    return OCRIndexedFrame(
-                        frame: frame,
-                        text: "OCR \(frameID.uuidString)",
-                        duration: 0.05,
-                        indexLag: 0.5
-                    )
+                    return OCRIndexedFrame(frame: frame, text: "OCR \(frameID.uuidString)")
                 }
             )
         )
@@ -47,12 +42,7 @@ final class OCRIndexingWorkerTests: XCTestCase {
                     let shouldIndex = await probe.recordIndexAttempt(frameID: frameID)
                     guard shouldIndex else { return nil }
 
-                    return OCRIndexedFrame(
-                        frame: frame,
-                        text: "OCR \(frameID.uuidString)",
-                        duration: 0.05,
-                        indexLag: 0.5
-                    )
+                    return OCRIndexedFrame(frame: frame, text: "OCR \(frameID.uuidString)")
                 }
             )
         )

@@ -1177,7 +1177,7 @@ final class OverlayTimelineTests: XCTestCase {
 
     private func makeBufferWithSymlinkedTextCache(
         repository: any FrameRepository,
-        diagnosticsLog: CaptureInstrumentationLogSink? = nil
+        diagnosticsLog: DiagnosticsLogSink? = nil
     ) async throws -> FrameBuffer {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("OverlayTimelineTests-\(UUID().uuidString)", isDirectory: true)
@@ -1315,7 +1315,7 @@ final class OverlayTimelineTests: XCTestCase {
 
 /// No-content diagnostics sink for asserting the Search category lines the
 /// overlay emits per completed search.
-private final class InMemoryDiagnosticsLog: CaptureInstrumentationLogSink {
+private final class InMemoryDiagnosticsLog: DiagnosticsLogSink {
     private(set) var entries: [(category: String, message: String)] = []
 
     func log(_ category: String, _ message: String) {

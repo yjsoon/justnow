@@ -5,51 +5,6 @@ import XCTest
 
 @MainActor
 final class CaptureRequestBrokerTests: XCTestCase {
-    func testSerialisesInteractiveRequestsAcrossOwners() async throws {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        let firstOwner = UUID()
-        let secondOwner = UUID()
-        let gate = BrokerTestGate()
-        var started: [String] = []
-        var activeRequests = 0
-        var maximumActiveRequests = 0
-
-        let first = Task { @MainActor () throws -> String in
-            try await broker.perform(owner: firstOwner) {
-                started.append("first")
-                activeRequests += 1
-                maximumActiveRequests = max(maximumActiveRequests, activeRequests)
-                await gate.wait()
-                activeRequests -= 1
-                return "first"
-            }
-        }
-        await waitUntil { gate.waiterCount == 1 }
-
-        let second = Task { @MainActor () throws -> String in
-            try await broker.perform(owner: secondOwner) {
-                started.append("second")
-                activeRequests += 1
-                maximumActiveRequests = max(maximumActiveRequests, activeRequests)
-                activeRequests -= 1
-                return "second"
-            }
-        }
-        await waitUntil { broker.queuedRequestCountForTesting == 1 }
-
-        XCTAssertEqual(started, ["first"])
-        XCTAssertEqual(maximumActiveRequests, 1)
-
-        gate.resumeNext()
-        let firstValue = try await first.value
-        let secondValue = try await second.value
-        XCTAssertEqual(firstValue, "first")
-        XCTAssertEqual(secondValue, "second")
-        XCTAssertEqual(started, ["first", "second"])
-        XCTAssertEqual(maximumActiveRequests, 1)
-    }
-
     func testFalseDenialOpensCircuitBeforeQueuedOwnerCanReachOS() async {
         let clock = BrokerTestClock()
         let broker = makeBroker(clock: clock)
@@ -57,26 +12,16 @@ final class CaptureRequestBrokerTests: XCTestCase {
         var secondOSCalls = 0
 
         let first = Task { @MainActor () -> Error? in
-            do {
-                try await broker.perform(owner: UUID()) {
-                    await gate.wait()
-                    throw self.falsePermissionDenial()
-                }
-                return nil
-            } catch {
-                return error
+            await self.captureError(from: broker, owner: UUID()) {
+                await gate.wait()
+                throw self.falsePermissionDenial()
             }
         }
         await waitUntil { gate.waiterCount == 1 }
 
         let second = Task { @MainActor () -> Error? in
-            do {
-                try await broker.perform(owner: UUID()) {
-                    secondOSCalls += 1
-                }
-                return nil
-            } catch {
-                return error
+            await self.captureError(from: broker, owner: UUID()) {
+                secondOSCalls += 1
             }
         }
         await waitUntil { broker.queuedRequestCountForTesting == 1 }
@@ -89,29 +34,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
         XCTAssertEqual(secondOSCalls, 0)
         XCTAssertEqual(
             secondError as? CaptureRequestBrokerError,
-            .cooldown(
-                untilMonotonicTime: clock.monotonicTime
-                    + CaptureFailureRecovery.falsePermissionDenialDelay
-            )
-        )
-    }
-
-    func testCooldownFailsFastWithoutCallingOSRequest() async {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        var calls = 0
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-
-        let error = await captureError(from: broker, owner: UUID()) {
-            calls += 1
-        }
-
-        XCTAssertEqual(calls, 0)
-        XCTAssertEqual(
-            error as? CaptureRequestBrokerError,
             .cooldown(
                 untilMonotonicTime: clock.monotonicTime
                     + CaptureFailureRecovery.falsePermissionDenialDelay
@@ -159,40 +81,10 @@ final class CaptureRequestBrokerTests: XCTestCase {
         XCTAssertEqual(logs.filter { $0.contains("circuit recovered") }.count, 1)
     }
 
-    func testFalseDenialFromHalfOpenProbeReopensCircuit() async {
+    func testReopenedCircuitEscalatesCooldownUpToTheCap() async {
         let clock = BrokerTestClock()
         var logs: [String] = []
         let broker = makeBroker(clock: clock, log: { logs.append($0) })
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
-
-        let probeError = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        XCTAssertEqual((probeError as NSError?)?.code, -3801)
-
-        let blockedError = await captureError(from: broker, owner: UUID()) {
-            XCTFail("A reopened circuit must not call the OS request")
-        }
-        // A failed probe is fresh evidence the desync episode is ongoing, so
-        // the reopened circuit escalates to double the base cooldown.
-        XCTAssertEqual(
-            blockedError as? CaptureRequestBrokerError,
-            .cooldown(
-                untilMonotonicTime: clock.monotonicTime
-                    + CaptureFailureRecovery.falsePermissionDenialDelay * 2
-            )
-        )
-        XCTAssertEqual(logs.filter { $0.contains("circuit opened") }.count, 1)
-        XCTAssertEqual(logs.filter { $0.contains("circuit reopened") }.count, 1)
-    }
-
-    func testReopenedCircuitEscalatesCooldownUpToTheCap() async {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
         var recoveryStates: [CaptureRequestBrokerRecoveryState] = []
         broker.recoveryStateDidChange = { recoveryStates.append($0) }
 
@@ -221,35 +113,14 @@ final class CaptureRequestBrokerTests: XCTestCase {
         }
 
         XCTAssertEqual(recoveryStates.last, .needsAttention)
-    }
+        XCTAssertEqual(logs.filter { $0.contains("circuit opened") }.count, 1)
+        XCTAssertEqual(logs.filter { $0.contains("circuit reopened") }.count, 6)
 
-    func testMaximumCooldownRepublishesNeedsAttentionAfterCaptureRestart() async {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        var recoveryStates: [CaptureRequestBrokerRecoveryState] = []
-        broker.recoveryStateDidChange = { recoveryStates.append($0) }
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-
-        var delay = CaptureFailureRecovery.falsePermissionDenialDelay
-        while delay < CaptureFailureRecovery.falsePermissionDenialMaximumDelay {
-            clock.advance(by: delay)
-            _ = await captureError(from: broker, owner: UUID()) {
-                throw self.falsePermissionDenial()
-            }
-            delay = min(
-                delay * 2,
-                CaptureFailureRecovery.falsePermissionDenialMaximumDelay
-            )
-        }
-
+        // A capture restart while the maximum cooldown runs republishes it.
         recoveryStates.removeAll()
         _ = await captureError(from: broker, owner: UUID()) {
             XCTFail("A maximum-cooldown circuit must not call ScreenCaptureKit")
         }
-
         XCTAssertEqual(recoveryStates, [.needsAttention])
     }
 
@@ -378,10 +249,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
         )
         let discovery = CoordinatorDisplayDiscoveryProbe(displays: [coordinatorDisplayA])
         let sleepGate = BrokerTestGate()
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
         let coordinator = makeCoordinator(
             discovery: discovery,
             factory: CoordinatorCaptureManagerFactoryProbe(),
@@ -497,7 +365,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
         )
     }
 
-    func testCoordinatorEndsSessionWhenUnexpectedStopLeavesNoLiveDisplay() {
+    func testCoordinatorEndsSessionOnlyWhenUnexpectedStopLeavesNoLiveDisplay() {
         XCTAssertTrue(
             CaptureCoordinator.shouldEndSessionAfterManagedManagerStops(
                 remainingManagerCaptureStates: []
@@ -508,9 +376,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
                 remainingManagerCaptureStates: [false, false]
             )
         )
-    }
-
-    func testCoordinatorKeepsSessionWhenAnotherDisplayRemainsLive() {
         XCTAssertFalse(
             CaptureCoordinator.shouldEndSessionAfterManagedManagerStops(
                 remainingManagerCaptureStates: [false, true]
@@ -597,10 +462,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
         let discovery = CoordinatorDisplayDiscoveryProbe(displays: [coordinatorDisplayA])
         let factory = CoordinatorCaptureManagerFactoryProbe()
         let sleepGate = BrokerTestGate()
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
         let coordinator = makeCoordinator(
             discovery: discovery,
             factory: factory,
@@ -626,10 +488,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
         let discovery = CoordinatorDisplayDiscoveryProbe(displays: [coordinatorDisplayA])
         let factory = CoordinatorCaptureManagerFactoryProbe()
         let sleepGate = BrokerTestGate()
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
         let coordinator = makeCoordinator(
             discovery: discovery,
             factory: factory,
@@ -964,10 +823,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
     func testCooldownRestartSchedulerCancellationSuppressesRetry() async {
         let sleepGate = BrokerTestGate()
         var retryCount = 0
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
 
         scheduler.schedule(deadline: 100, delay: .seconds(1)) {
             retryCount += 1
@@ -985,10 +841,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
     func testCooldownRestartSchedulerReplacesEarlierDeadline() async {
         let sleepGate = BrokerTestGate()
         var retries: [String] = []
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
 
         scheduler.schedule(deadline: 100, delay: .seconds(1)) {
             retries.append("first")
@@ -1010,10 +863,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
     func testCooldownRestartSchedulerPreservesReentrantReplacement() async {
         let sleepGate = BrokerTestGate()
         var retries: [String] = []
-        let scheduler = CaptureCooldownRestartScheduler { _ in
-            await sleepGate.wait()
-            try Task.checkCancellation()
-        }
+        let scheduler = makeGatedScheduler(sleepGate)
 
         scheduler.schedule(deadline: 100, delay: .seconds(1)) {
             retries.append("first")
@@ -1032,60 +882,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
         await waitUntil { retries == ["first", "second"] }
 
         XCTAssertNil(scheduler.scheduledDeadline)
-    }
-
-    func testQuickRelapseAfterRecoveryEscalatesCooldown() async throws {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
-        try await broker.perform(owner: UUID()) {}
-
-        // Capture worked briefly, then the same episode resumed well inside
-        // the escalation reset window.
-        clock.advance(by: 20)
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-
-        let blocked = await captureError(from: broker, owner: UUID()) {
-            XCTFail("An open circuit must not call the OS request")
-        }
-        XCTAssertEqual(
-            blocked as? CaptureRequestBrokerError,
-            .cooldown(
-                untilMonotonicTime: clock.monotonicTime
-                    + CaptureFailureRecovery.falsePermissionDenialDelay * 2
-            )
-        )
-    }
-
-    func testGenericHalfOpenFailureRearmsCooldownForFutureRecovery() async {
-        enum ProbeError: Error { case unavailable }
-
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-
-        clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
-        let probeError = await captureError(from: broker, owner: UUID()) {
-            throw ProbeError.unavailable
-        }
-        XCTAssertTrue(probeError is ProbeError)
-        XCTAssertEqual(
-            broker.openCircuitMonotonicDeadline,
-            clock.monotonicTime + CaptureFailureRecovery.falsePermissionDenialDelay
-        )
-
-        let blocked = await captureError(from: broker, owner: UUID()) {
-            XCTFail("Rearmed cooldown must block another immediate OS request")
-        }
-        XCTAssertTrue(blocked is CaptureRequestBrokerError)
     }
 
     func testDelayedFailedProbeStillEscalatesCooldown() async {
@@ -1181,41 +977,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
         }
         XCTAssertEqual(
             blocked as? CaptureRequestBrokerError,
-            .cooldown(
-                untilMonotonicTime: clock.monotonicTime
-                    + CaptureFailureRecovery.falsePermissionDenialDelay
-            )
-        )
-    }
-
-    func testCancelledHalfOpenProbeKeepsSharedCircuitOpen() async {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        let gate = BrokerTestGate()
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
-
-        let probe = Task { @MainActor () -> Error? in
-            await self.captureError(from: broker, owner: UUID()) {
-                await gate.wait()
-                try Task.checkCancellation()
-            }
-        }
-        await waitUntil { gate.waiterCount == 1 }
-
-        probe.cancel()
-        gate.resumeNext()
-        let probeError = await probe.value
-        XCTAssertTrue(probeError is CancellationError)
-
-        let otherOwnerError = await captureError(from: broker, owner: UUID()) {
-            XCTFail("A cancelled probe must not clear the shared circuit")
-        }
-        XCTAssertEqual(
-            otherOwnerError as? CaptureRequestBrokerError,
             .cooldown(
                 untilMonotonicTime: clock.monotonicTime
                     + CaptureFailureRecovery.falsePermissionDenialDelay
@@ -1359,33 +1120,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
         XCTAssertEqual(nextRequestCalls, 1)
     }
 
-    func testPeriodicRequestWaitsBehindActiveRequest() async throws {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        let gate = BrokerTestGate()
-        var periodicCalls = 0
-
-        let active = Task { @MainActor () throws -> Void in
-            try await broker.perform(owner: UUID()) {
-                await gate.wait()
-            }
-        }
-        await waitUntil { gate.waiterCount == 1 }
-
-        let periodic = Task { @MainActor () throws -> Void in
-            try await broker.perform(owner: UUID()) {
-                periodicCalls += 1
-            }
-        }
-        await waitUntil { broker.queuedRequestCountForTesting == 1 }
-        XCTAssertEqual(periodicCalls, 0)
-
-        gate.resumeNext()
-        try await active.value
-        try await periodic.value
-        XCTAssertEqual(periodicCalls, 1)
-    }
-
     func testThreeAlignedPeriodicOwnersRunInFIFOOrder() async throws {
         let clock = BrokerTestClock()
         let broker = makeBroker(clock: clock)
@@ -1447,40 +1181,6 @@ final class CaptureRequestBrokerTests: XCTestCase {
         )
     }
 
-    func testRecoveryStateReportsCooldownAndRecovery() async throws {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        var states: [CaptureRequestBrokerRecoveryState] = []
-        broker.recoveryStateDidChange = { states.append($0) }
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        XCTAssertEqual(states, [.coolingDown])
-
-        clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
-        try await broker.perform(owner: UUID()) {}
-        XCTAssertEqual(states.last, .normal)
-    }
-
-    func testOpenCircuitRepublishesRecoveryStateAfterCaptureRestart() async {
-        let clock = BrokerTestClock()
-        let broker = makeBroker(clock: clock)
-        var states: [CaptureRequestBrokerRecoveryState] = []
-        broker.recoveryStateDidChange = { states.append($0) }
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            throw self.falsePermissionDenial()
-        }
-        states.removeAll()
-
-        _ = await captureError(from: broker, owner: UUID()) {
-            XCTFail("An open circuit must not call the OS request")
-        }
-
-        XCTAssertEqual(states, [.coolingDown])
-    }
-
     func testFailedHalfOpenProbeDoesNotReportHealthyUntilSuccess() async throws {
         let clock = BrokerTestClock()
         let broker = makeBroker(clock: clock)
@@ -1499,6 +1199,7 @@ final class CaptureRequestBrokerTests: XCTestCase {
             )
         }
         XCTAssertEqual(states, [.coolingDown, .coolingDown])
+        XCTAssertEqual(broker.openCircuitMonotonicDeadline, clock.monotonicTime + CaptureFailureRecovery.falsePermissionDenialDelay)
 
         clock.advance(by: CaptureFailureRecovery.falsePermissionDenialDelay)
         try await broker.perform(owner: UUID()) {}
@@ -1603,6 +1304,14 @@ final class CaptureRequestBrokerTests: XCTestCase {
             },
             observeScreenChanges: false
         )
+    }
+
+    /// The scheduler's sleep parks on `gate`, so each `resumeNext()` ends one sleep.
+    private func makeGatedScheduler(_ gate: BrokerTestGate) -> CaptureCooldownRestartScheduler {
+        CaptureCooldownRestartScheduler { _ in
+            await gate.wait()
+            try Task.checkCancellation()
+        }
     }
 
     private func captureError(

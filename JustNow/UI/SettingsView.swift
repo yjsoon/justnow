@@ -24,7 +24,6 @@ struct SettingsView: View {
     @AppStorage(AppStorageKey.overlayDismissModifiers) private var overlayDismissModifiers: Int = AppStorageDefault.overlayDismissModifiers
     @AppStorage(AppStorageKey.textGrabSoundEnabled) private var textGrabSoundEnabled: Bool = AppStorageDefault.textGrabSoundEnabled
     @AppStorage(AppStorageKey.saveScreenshotSoundEnabled) private var saveScreenshotSoundEnabled: Bool = AppStorageDefault.saveScreenshotSoundEnabled
-    @AppStorage(AppStorageKey.textGrabDebugPreviewEnabled) private var textGrabDebugPreviewEnabled: Bool = AppStorageDefault.textGrabDebugPreviewEnabled
     @AppStorage(AppStorageKey.rewindDragAction) private var rewindDragAction: String = AppStorageDefault.rewindDragAction
     @AppStorage(AppStorageKey.timelineScrollDirection)
     private var timelineScrollDirection: String = AppStorageDefault.timelineScrollDirection
@@ -54,8 +53,6 @@ struct SettingsView: View {
     @State private var projectionSamples: [FrameStorageSample] = []
     @State private var connectedDisplayIDs: [UUID] = []
     @State private var showClearConfirmation = false
-    @State private var telemetrySnapshot: SearchTelemetrySnapshot = .empty
-    @State private var isSearchDiagnosticsExpanded = false
     @State private var launchAtLoginAlertMessage: String?
     @State private var clearHistoryAlertMessage: String?
     @State private var showRelaunchConfirmation = false
@@ -243,15 +240,6 @@ struct SettingsView: View {
                 }
 
                 Toggle("Play copied-text sound", isOn: $textGrabSoundEnabled)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Show text-grab debug preview", isOn: $textGrabDebugPreviewEnabled)
-
-                    Text("Copied text is cleaned up before it lands on the clipboard. Debug preview shows the exact crop sent into OCR.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
 
             Section("Screenshot save location") {
@@ -458,47 +446,6 @@ struct SettingsView: View {
                     }
                 }
             }
-
-            Section("Search Diagnostics") {
-                DisclosureGroup(isExpanded: $isSearchDiagnosticsExpanded) {
-                    VStack(spacing: 10) {
-                        HStack {
-                            Text("Index queue")
-                            Spacer()
-                            Text("\(telemetrySnapshot.queueDepth) / \(telemetrySnapshot.queueCapacity)")
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack {
-                            Text("OCR throughput")
-                            Spacer()
-                            Text("\(formatRate(telemetrySnapshot.ocrPerSecond))")
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack {
-                            Text("OCR duration (avg/p95)")
-                            Spacer()
-                            Text("\(formatSeconds(telemetrySnapshot.averageOCRDuration)) / \(formatSeconds(telemetrySnapshot.p95OCRDuration))")
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack {
-                            Text("Index lag (avg/p95)")
-                            Spacer()
-                            Text("\(formatSeconds(telemetrySnapshot.averageIndexLag)) / \(formatSeconds(telemetrySnapshot.p95IndexLag))")
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text("These numbers update every 2 seconds and never leave this Mac.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 6)
-                } label: {
-                    Text("Local search statistics")
-                }
-            }
         }
         .formStyle(.grouped)
         .tabItem {
@@ -684,20 +631,13 @@ struct SettingsView: View {
         context.launchAtLoginManager.map(ObjectIdentifier.init)
     }
 
+    /// Storage aggregation touches SQLite and filesystem allocation metadata,
+    /// so refresh it on a slow cadence while Settings is open.
     private func refreshSettingsLoop() async {
-        var cyclesSinceStorageRefresh = 0
         while !Task.isCancelled {
-            let snapshot = await SearchTelemetry.shared.snapshot()
+            try? await Task.sleep(for: .seconds(30))
             guard !Task.isCancelled else { return }
-            telemetrySnapshot = snapshot
-            cyclesSinceStorageRefresh += 1
-            if cyclesSinceStorageRefresh >= 15 {
-                // Storage aggregation touches SQLite and filesystem allocation metadata.
-                // Keep it current without repeating that work on the telemetry cadence.
-                await updateStorageInfo()
-                cyclesSinceStorageRefresh = 0
-            }
-            try? await Task.sleep(for: .seconds(2))
+            await updateStorageInfo()
         }
     }
 
@@ -723,14 +663,6 @@ struct SettingsView: View {
             return "\(rounded / 60)m \(rounded % 60)s"
         }
         return "\(rounded)s"
-    }
-
-    private func formatRate(_ value: Double) -> String {
-        String(format: "%.2f/s", value)
-    }
-
-    private func formatSeconds(_ value: TimeInterval) -> String {
-        String(format: "%.2fs", value)
     }
 
     private var automaticChecksBinding: Binding<Bool> {

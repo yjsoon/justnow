@@ -4,8 +4,6 @@ import Foundation
 struct OCRIndexedFrame: Sendable {
     let frame: StoredFrame
     let text: String
-    let duration: TimeInterval
-    let indexLag: TimeInterval
 }
 
 struct OCRIndexingWorkerDependencies: Sendable {
@@ -21,8 +19,6 @@ struct OCRIndexingWorkerDependencies: Sendable {
                 await textCache.hasCachedText(for: frameID)
             },
             indexFrame: { frame in
-                let startedAt = Date()
-
                 do {
                     // Index at the captured resolution. Fast OCR needs about
                     // two pixels per point to read normal-size UI text, and
@@ -31,12 +27,7 @@ struct OCRIndexingWorkerDependencies: Sendable {
                     let text = await TextRecognitionManager.extractText(from: image, mode: .searchIndex)
                     guard !Task.isCancelled else { return nil }
 
-                    return OCRIndexedFrame(
-                        frame: frame,
-                        text: text,
-                        duration: Date().timeIntervalSince(startedAt),
-                        indexLag: Date().timeIntervalSince(frame.timestamp)
-                    )
+                    return OCRIndexedFrame(frame: frame, text: text)
                 } catch {
                     return nil
                 }

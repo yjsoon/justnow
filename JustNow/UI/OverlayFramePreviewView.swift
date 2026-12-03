@@ -23,14 +23,12 @@ struct FramePreviewView: View {
     @Binding var textGrabBannerState: TextGrabBannerState
 
     @AppStorage(AppStorageKey.textGrabSoundEnabled) private var textGrabSoundEnabled: Bool = AppStorageDefault.textGrabSoundEnabled
-    @AppStorage(AppStorageKey.textGrabDebugPreviewEnabled) private var textGrabDebugPreviewEnabled: Bool = AppStorageDefault.textGrabDebugPreviewEnabled
     @State private var image: CGImage?
     @State private var loadedFrameID: UUID?
     @State private var isLoading = false
     @State private var showsDeferredLoadOverlay = false
     @State private var loadFailed = false
     @State private var searchTextLayout: SearchTextLayout?
-    @State private var textGrabDebugSnapshot: TextGrabDebugSnapshot?
     @State private var loadOverlayTask: Task<Void, Never>?
 
     private let loadIndicatorDelay: Duration = .milliseconds(140)
@@ -71,18 +69,9 @@ struct FramePreviewView: View {
                                     image: image,
                                     viewModel: viewModel,
                                     soundEnabled: textGrabSoundEnabled,
-                                    debugCaptureEnabled: textGrabDebugPreviewEnabled,
-                                    bannerState: $textGrabBannerState,
-                                    debugSnapshot: $textGrabDebugSnapshot
+                                    bannerState: $textGrabBannerState
                                 )
                                 .id(frame.id)
-                            }
-                        }
-                        .overlay(alignment: .bottomLeading) {
-                            if isShowingCurrentFrame, textGrabDebugPreviewEnabled, let textGrabDebugSnapshot {
-                                TextGrabDebugPreview(snapshot: textGrabDebugSnapshot)
-                                    .padding(20)
-                                    .allowsHitTesting(false)
                             }
                         }
                         .overlay {
@@ -125,7 +114,6 @@ struct FramePreviewView: View {
             loadFailed = false
             searchTextLayout = nil
             textGrabBannerState = .hint
-            textGrabDebugSnapshot = nil
 
             if image != nil {
                 loadOverlayTask = Task {
@@ -164,11 +152,6 @@ struct FramePreviewView: View {
             guard !Task.isCancelled else { return }
             isLoading = false
             showsDeferredLoadOverlay = false
-        }
-        .onChange(of: textGrabDebugPreviewEnabled) { _, isEnabled in
-            if !isEnabled {
-                textGrabDebugSnapshot = nil
-            }
         }
         .task(id: searchHighlightLoadKey) {
             guard shouldShowSearchHighlights, isShowingCurrentFrame, let image else {

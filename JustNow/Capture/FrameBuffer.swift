@@ -162,8 +162,7 @@ class FrameBuffer {
     /// payloads remain available for direct text grab and image viewing.
     private var durablePhysicalFrameIDs: Set<UUID> = []
     private var lastAcceptedObservation: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
-    private let captureInstrumentation: CapturePersistenceInstrumentation
-    private let diagnosticsLog: CaptureInstrumentationLogSink?
+    private let diagnosticsLog: DiagnosticsLogSink?
     private let frameRepository: any FrameRepository
     /// Effective source configuration fixed when this buffer was constructed.
     /// Saved Settings changes are intentionally compared against this value.
@@ -205,8 +204,6 @@ class FrameBuffer {
     private var recoveryFrameGeneration = 0
     private var recoverySessionAttemptCount = 0
     private let maxIngestBacklog = 6
-    private static let captureInstrumentationDiagnosticInterval: TimeInterval = 300
-    private var lastCaptureInstrumentationDiagnosticAt: Date = .distantPast
     /// Bumped in `clear()` so in-flight ingest work can drop results and avoid racing a reset buffer.
     private var ingestGeneration = 0
     /// Epoch for repository results that can change the in-memory projection.
@@ -238,7 +235,6 @@ class FrameBuffer {
     private let repositoryReconciliationGate = CaptureReconciliationGate()
     private var activeClearOperationCount = 0
     private var clearWaiters: [(id: UUID, continuation: CheckedContinuation<ClearWaitResult, Never>)] = []
-    private let searchTelemetry = SearchTelemetry.shared
 
     // Pause pruning while overlay is open to prevent "Frame removed" issues
     var isPruningPaused: Bool = false
@@ -267,14 +263,12 @@ class FrameBuffer {
     init(
         retentionPolicy: RetentionPolicy,
         storageDirectory: URL? = nil,
-        diagnosticsLog: CaptureInstrumentationLogSink?,
+        diagnosticsLog: DiagnosticsLogSink?,
         frameRepository: (any FrameRepository)? = nil,
         historyStorageMode: HistoryStorageMode? = nil,
         jpegEncoder: FrameJPEGEncoder = FrameJPEGEncoder(),
         ocrIndexingWorker: OCRIndexingWorker? = nil
     ) async throws {
-        let instrumentation = CapturePersistenceInstrumentation()
-        self.captureInstrumentation = instrumentation
         self.diagnosticsLog = diagnosticsLog
         self.jpegEncoder = jpegEncoder
         let resolvedHistoryStorageMode = historyStorageMode ?? HistoryStorageMode.launchDefault()
@@ -317,9 +311,6 @@ class FrameBuffer {
         // Prune stale text cache entries
         let validIDs = Set(frames.map { $0.id })
         await textCache.prune(keepingFrameIDs: validIDs)
-        // The scheduled report is deliberately delayed; `flushCaches()` emits
-        // the one final aggregate line for short sessions.
-        lastCaptureInstrumentationDiagnosticAt = Date()
     }
 
     // MARK: - Capture
@@ -327,7 +318,6 @@ class FrameBuffer {
     func addFrame(_ cgImage: CGImage, timestamp: Date, display: DisplayInfo?) {
         guard !isMemoryPressureMaintenanceActive,
               isCaptureSessionActive || captureSessionIntentActive else { return }
-        captureInstrumentation.recordCapturedFrame(displayID: display?.id)
         // Skip black frames only during sleep/wake transitions.
         if shouldCheckBlackFrame(at: timestamp) && blackFrameDetector.isBlackFrame(cgImage) {
             captureLogger.debug("Skipping black frame")
@@ -403,7 +393,6 @@ class FrameBuffer {
     func addFrameSync(_ cgImage: CGImage, timestamp: Date, display: DisplayInfo?) async {
         guard !isMemoryPressureMaintenanceActive,
               isCaptureSessionActive || captureSessionIntentActive || isBufferClearing else { return }
-        captureInstrumentation.recordCapturedFrame(displayID: display?.id)
         if shouldCheckBlackFrame(at: timestamp) && blackFrameDetector.isBlackFrame(cgImage) {
             return
         }
@@ -851,13 +840,6 @@ class FrameBuffer {
                 if self.activeCaptureSession?.id == session.id {
                     self.activeCaptureSession = nil
                 }
-            } catch let failure as DurablePromotionFailure {
-                self.captureInstrumentation.recordPersistedJPEG(receipt: failure.writeReceipt)
-                self.pendingCaptureSessionClose = PendingCaptureSessionClose(
-                    session: session,
-                    reason: reason
-                )
-                throw failure
             } catch {
                 self.pendingCaptureSessionClose = PendingCaptureSessionClose(
                     session: session,
@@ -974,8 +956,6 @@ class FrameBuffer {
     }
 
     private func resetInMemoryAfterRepositoryClear() async throws {
-        captureInstrumentation.reset()
-        lastCaptureInstrumentationDiagnosticAt = Date()
         timelineEntries.removeAll()
         timelineOrderBySpanID.removeAll()
         nextTimelineOrder = 0
@@ -1023,16 +1003,6 @@ class FrameBuffer {
                             id: session.id,
                             reason: .cleared
                         )
-                    } catch let failure as DurablePromotionFailure {
-                        if self.repositoryEffectGeneration == staleCloseRepositoryGeneration {
-                            self.captureInstrumentation.recordPersistedJPEG(
-                                receipt: failure.writeReceipt
-                            )
-                            self.pendingCaptureSessionClose = PendingCaptureSessionClose(
-                                session: session,
-                                reason: .cleared
-                            )
-                        }
                     } catch {
                         if self.repositoryEffectGeneration == staleCloseRepositoryGeneration {
                             self.pendingCaptureSessionClose = PendingCaptureSessionClose(
@@ -1061,16 +1031,10 @@ class FrameBuffer {
             return
         }
         guard let pendingCaptureSessionClose else { return }
-        let effects: FrameRepositoryEffects
-        do {
-            effects = try await frameRepository.endCaptureSession(
-                id: pendingCaptureSessionClose.session.id,
-                reason: pendingCaptureSessionClose.reason
-            )
-        } catch let failure as DurablePromotionFailure {
-            captureInstrumentation.recordPersistedJPEG(receipt: failure.writeReceipt)
-            throw failure
-        }
+        let effects = try await frameRepository.endCaptureSession(
+            id: pendingCaptureSessionClose.session.id,
+            reason: pendingCaptureSessionClose.reason
+        )
         if let repositoryGeneration,
            repositoryGeneration != self.repositoryEffectGeneration {
             return
@@ -1127,12 +1091,6 @@ class FrameBuffer {
         return result
     }
 
-    /// Capture/persistence measurements for the staged storage redesign. This
-    /// is intentionally read-only and does not change frame handling.
-    func captureInstrumentationSnapshot() -> CapturePersistenceInstrumentationSnapshot {
-        captureInstrumentation.currentSnapshot()
-    }
-
     func updateSaveOptions(_ options: FrameSaveOptions, duplicatePolicy: DuplicateFramePolicy) {
         saveOptions = options
         self.duplicatePolicy = duplicatePolicy
@@ -1174,7 +1132,6 @@ class FrameBuffer {
             DiagnosticsLog.shared.log("Capture", "Failed to retry capture history close while flushing: \(detail)")
         }
         await frameRepository.flush()
-        maybeLogCaptureInstrumentation(force: true)
     }
 
     // MARK: - Private
@@ -1296,38 +1253,20 @@ class FrameBuffer {
         )
 
         if prioritiseSync {
-            let droppedAsyncIngests = ingestQueue.reduce(into: 0) { count, pending in
-                if pending.syncContinuation == nil {
-                    count += 1
-                }
-            }
             ingestQueue.removeAll { $0.syncContinuation == nil }
-            captureInstrumentation.recordDroppedAsyncIngests(
-                droppedAsyncIngests,
-                reason: .syncPriority
-            )
         }
 
         ingestQueue.append(pending)
-        captureInstrumentation.recordPreTrimIngestQueueDepth(ingestQueue.count)
-        let droppedForBacklogLimit = trimIngestQueueIfNeeded()
-        captureInstrumentation.recordDroppedAsyncIngests(
-            droppedForBacklogLimit,
-            reason: .backlogLimit
-        )
-        captureInstrumentation.recordIngestQueueDepth(ingestQueue.count)
+        trimIngestQueueIfNeeded()
         startIngestProcessorIfNeeded()
     }
 
     /// Drops oldest async-only pending captures until at most `maxIngestBacklog` remain.
-    private func trimIngestQueueIfNeeded() -> Int {
-        var droppedCount = 0
+    private func trimIngestQueueIfNeeded() {
         while ingestQueue.count > maxIngestBacklog,
               let dropIndex = ingestQueue.firstIndex(where: { $0.syncContinuation == nil }) {
             ingestQueue.remove(at: dropIndex)
-            droppedCount += 1
         }
-        return droppedCount
     }
 
     private func startIngestProcessorIfNeeded() {
@@ -1363,11 +1302,6 @@ class FrameBuffer {
             work.syncContinuation?.resume(returning: .retryAfterClear)
             return
         }
-        captureInstrumentation.recordPerceptualObservation(
-            hash: hash,
-            timestamp: work.timestamp,
-            displayID: work.displayID
-        )
         let result = await persistIngestedFrame(
             cgImage: work.cgImage,
             timestamp: work.timestamp,
@@ -1376,7 +1310,6 @@ class FrameBuffer {
             displayName: work.displayName,
             ingestGeneration: work.generation
         )
-        maybeLogCaptureInstrumentation()
         work.syncContinuation?.resume(returning: result)
     }
 
@@ -1384,21 +1317,6 @@ class FrameBuffer {
     /// must be able to distinguish a failed search from a true no-match.
     func logSearchDiagnostics(_ message: String) {
         diagnosticsLog?.log("Search", message)
-    }
-
-    private func maybeLogCaptureInstrumentation(force: Bool = false) {
-        guard let diagnosticsLog else { return }
-
-        let now = Date()
-        guard force || now.timeIntervalSince(lastCaptureInstrumentationDiagnosticAt) >= Self.captureInstrumentationDiagnosticInterval else {
-            return
-        }
-
-        lastCaptureInstrumentationDiagnosticAt = now
-        diagnosticsLog.log(
-            "CaptureMetrics",
-            CapturePersistenceInstrumentationDiagnosticsFormat.line(captureInstrumentation.currentSnapshot())
-        )
     }
 
     private func matchesIngestGeneration(_ generation: Int) -> Bool {
@@ -1437,11 +1355,6 @@ class FrameBuffer {
             guard !Task.isCancelled, generation == ingestGeneration else {
                 return .retryAfterClear
             }
-            captureInstrumentation.recordEncodedJPEG(
-                jpegData,
-                displayID: displayID,
-                compareAgainstPersistedBaseline: admissionMode != .hybridEveryCapture
-            )
             let repositoryGeneration = repositoryEffectGeneration
             let reconciliationResult = try await repositoryReconciliationGate.withPermitIgnoringCancellation {
                 guard generation == self.ingestGeneration,
@@ -1464,11 +1377,7 @@ class FrameBuffer {
                 guard repositoryGeneration == self.repositoryEffectGeneration else {
                     return SyncIngestResult.retryAfterClear
                 }
-                await self.applyRepositoryEffects(
-                    saveResult.effects,
-                    acceptedJPEGData: admissionMode == .hybridEveryCapture ? jpegData : nil,
-                    acceptedDisplayID: displayID
-                )
+                await self.applyRepositoryEffects(saveResult.effects)
                 self.recordAcceptedObservation(
                     hash: frame.hash,
                     timestamp: frame.timestamp,
@@ -1484,7 +1393,6 @@ class FrameBuffer {
         } catch is CancellationError {
             return .retryAfterClear
         } catch let failure as DurablePromotionFailure {
-            captureInstrumentation.recordPersistedJPEG(receipt: failure.writeReceipt)
             captureLogger.error(
                 "Durable promotion will retry: \(failure.underlyingDescription, privacy: .public)"
             )
@@ -1567,16 +1475,7 @@ class FrameBuffer {
     /// can upsert more than one span; durable transitions are fenced by a set
     /// so OCR is enqueued once even if an idempotent retry returns the same
     /// canonical entry.
-    private func applyRepositoryEffects(
-        _ effects: FrameRepositoryEffects,
-        acceptedJPEGData: Data? = nil,
-        acceptedDisplayID: UUID? = nil
-    ) async {
-        captureInstrumentation.recordRepositoryEffects(
-            effects,
-            acceptedJPEGData: acceptedJPEGData,
-            acceptedDisplayID: acceptedDisplayID
-        )
+    private func applyRepositoryEffects(_ effects: FrameRepositoryEffects) async {
         await applyRepositoryInvalidation(effects.invalidation)
 
         var timelineChanged = false
@@ -1607,14 +1506,7 @@ class FrameBuffer {
         for event in effects.persistenceEvents {
             let frameID: UUID?
             switch event {
-            case .durableAnchor(
-                reason: _,
-                wroteDurableJPEG: _,
-                jpegData: _,
-                frameID: let id,
-                displayID: _,
-                metadataByteCount: _
-            ), .spanCheckpoint(frameID: let id, metadataByteCount: _):
+            case .durableAnchor(reason: _, frameID: let id), .spanCheckpoint(frameID: let id):
                 frameID = id
             case .volatileAdmission, .exactDuplicate, .pressureDrop:
                 frameID = nil
@@ -1752,7 +1644,6 @@ class FrameBuffer {
         guard ocrFrameQueue.enqueue(frame) else { return }
 
         applyOCRQueuePolicy(policy)
-        recordQueueDepthTelemetry()
         startBackgroundOCRIndexingIfNeeded()
     }
 
@@ -1777,7 +1668,6 @@ class FrameBuffer {
 
         ocrFrameQueue.enqueue(contentsOf: eligibleFrames.sorted { $0.timestamp < $1.timestamp })
         applyOCRQueuePolicy(policy)
-        recordQueueDepthTelemetry()
     }
 
     private func startBackgroundOCRIndexingIfNeeded() {
@@ -1797,7 +1687,6 @@ class FrameBuffer {
 
         guard clearQueue else { return }
         ocrFrameQueue.clear()
-        recordQueueDepthTelemetry()
     }
 
     private func removeQueuedOCRFrames(ids: Set<UUID>) {
@@ -1805,7 +1694,6 @@ class FrameBuffer {
         guard !ocrFrameQueue.isEmpty else { return }
 
         ocrFrameQueue.remove(ids: ids)
-        recordQueueDepthTelemetry()
     }
 
     private func shouldContinueOCR(for frame: StoredFrame) -> Bool {
@@ -1840,9 +1728,7 @@ class FrameBuffer {
             guard ocrIndexingPolicy.isEnabled else { return }
             let policy = ocrIndexingPolicy
             applyOCRQueuePolicy(policy)
-            recordQueueDepthTelemetry()
             let dequeuedFrames = ocrFrameQueue.dequeue(limit: policy.concurrentJobs)
-            recordQueueDepthTelemetry()
             guard !dequeuedFrames.isEmpty else { return }
 
             let framesToIndex = dequeuedFrames.filter(shouldContinueOCR(for:))
@@ -1854,14 +1740,7 @@ class FrameBuffer {
                     ocrIndexingFramesByTask[taskGeneration] = 0
                     return
                 }
-                guard await cacheOCRTextIfCurrent(indexedFrame.text, for: indexedFrame.frame) else {
-                    continue
-                }
-
-                await searchTelemetry.recordBackgroundOCR(
-                    duration: indexedFrame.duration,
-                    indexLag: indexedFrame.indexLag
-                )
+                _ = await cacheOCRTextIfCurrent(indexedFrame.text, for: indexedFrame.frame)
             }
             ocrIndexingFramesByTask[taskGeneration] = 0
 
@@ -1869,15 +1748,6 @@ class FrameBuffer {
             if sleepDuration > 0 {
                 try? await Task.sleep(for: .seconds(sleepDuration))
             }
-        }
-    }
-
-    private func recordQueueDepthTelemetry() {
-        let depth = ocrFrameQueue.count
-        let capacity = ocrIndexingPolicy.maxQueueDepth
-
-        Task(priority: .utility) {
-            await SearchTelemetry.shared.recordQueueDepth(depth: depth, capacity: capacity)
         }
     }
 
