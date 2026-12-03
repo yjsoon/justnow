@@ -38,9 +38,34 @@
 
       <main class="release-list">
         <article class="release-card">
-          <h2>v1.5.7</h2>
+          <h2>v1.5.9</h2>
           <div class="release-meta">
             <span>Current public build</span>
+            <span>December 3, 2026</span>
+          </div>
+          <ul>
+            <li>Update search results as you type instead of after a pause, so most searches show results in a few hundredths of a second. Searches with accented or non-Latin letters still wait for a pause in typing.</li>
+            <li>Open rewind faster with a long history: JustNow no longer rereads every saved frame each time it opens.</li>
+          </ul>
+        </article>
+        <article class="release-card">
+          <h2>v1.5.8</h2>
+          <div class="release-meta">
+            <span>Previous release</span>
+            <span>December 3, 2026</span>
+          </div>
+          <ul>
+            <li>Ask macOS for Screen Recording permission the first time JustNow launches without it, so JustNow is already in the Screen &amp; System Audio Recording list and you only turn it on. macOS 27.3 moves privacy settings towards choosing the requesting app from a list, which makes dragging an app in less dependable. Later launches without permission still show JustNow&#x27;s own steps.</li>
+            <li>Dock the Screen Recording guide beside System Settings instead of over the app list, so it no longer covers the + button. It now leads with turning JustNow on, and still offers JustNow to drag in.</li>
+            <li>Remove the Search Diagnostics statistics from Settings → Capture and the text-grab debug preview from Settings → Rewind. Both were developer aids; search and text grab work as before.</li>
+            <li>Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.</li>
+            <li>Launch on macOS 15 again. Since 1.5.0, JustNow quit at launch on macOS 15 because it required a screenshot API that only exists on macOS 26 and later.</li>
+          </ul>
+        </article>
+        <article class="release-card">
+          <h2>v1.5.7</h2>
+          <div class="release-meta">
+            <span>Previous release</span>
             <span>November 7, 2026</span>
           </div>
           <ul>
