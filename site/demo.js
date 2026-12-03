@@ -58,8 +58,17 @@
   // Each chapter leads into the next; Pause wraps back to Rewind.
   video.addEventListener("ended", () => show((current + 1) % chapters.length, true));
 
+  let inView = false;
+
+  // Playing starts only in view: bring the video back when it has scrolled
+  // away, so the observer can pause it again when the visitor leaves.
+  function reveal() {
+    if (!inView) demo.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
+  }
+
   function pick(i) {
     userPaused = false;
+    reveal();
     show(i, true);
   }
 
@@ -67,21 +76,23 @@
 
   playButton.addEventListener("click", () => {
     userPaused = !video.paused;
-    if (video.paused) video.play(); else video.pause();
+    if (video.paused) { reveal(); video.play(); } else video.pause();
   });
 
   document.querySelectorAll("[data-show-chapter]").forEach((link) => link.addEventListener("click", (e) => {
     e.preventDefault();
-    demo.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
     pick(Number(link.dataset.showChapter));
+    // Keep keyboard users in the player rather than back on the link.
+    playButton.focus({ preventScroll: true });
   }));
 
   show(0, false);
   // Start when the player scrolls into view; pause when it leaves.
   new IntersectionObserver((entries) => {
     for (const entry of entries) {
-      if (entry.isIntersecting && !userPaused && !reduceMotion) video.play().catch(() => {});
-      else if (!entry.isIntersecting) video.pause();
+      inView = entry.isIntersecting;
+      if (inView && !userPaused && !reduceMotion) video.play().catch(() => {});
+      else if (!inView) video.pause();
     }
   }, { threshold: 0.5 }).observe(video);
 })();
