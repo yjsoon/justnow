@@ -1,0 +1,133 @@
+/* Landing-page demo: real JustNow recordings with chapter buttons. */
+
+.hero { padding-bottom: var(--space-xl); }
+
+.demo {
+  margin: 0 0 var(--space-2xl);
+}
+
+.demo-player {
+  overflow: hidden;
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 24px var(--shadow-subtle);
+  background: #111;
+}
+
+.demo-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.demo-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-top: var(--space-md);
+}
+
+.demo-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: chapter;
+}
+
+.demo-chapters button {
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 0.3rem 0.75rem;
+  border-radius: 99rem;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.demo-chapters li { counter-increment: chapter; }
+.demo-chapters button::before { content: counter(chapter) "  "; opacity: 0.6; }
+
+.demo-chapters button:hover { color: var(--text); border-color: var(--kbd-border); }
+
+.demo-chapters button[aria-current="step"],
+.demo-play[aria-pressed="true"]::before {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* Round play/pause button: the ring is its edge and fills as the chapter
+   plays; the disc inside turns solid while playing. */
+.demo-play {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.demo-play::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+}
+
+.demo-play[aria-pressed="true"] { color: var(--accent-fg); }
+.demo-play[aria-pressed="false"]:hover { color: var(--text); }
+.demo-play[aria-pressed="false"]:hover::before { border-color: var(--kbd-border); }
+
+.demo-icon { position: relative; width: 0.95rem; height: 0.95rem; fill: currentColor; }
+.demo-play[aria-pressed="true"] .demo-icon-play,
+.demo-play[aria-pressed="false"] .demo-icon-pause { display: none; }
+
+.demo-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.demo-ring circle { fill: none; stroke-width: 2.5; }
+.demo-ring-track { stroke: var(--border); }
+.demo-ring-progress {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+}
+
+.demo-caption {
+  min-height: 3.3em;
+  margin: var(--space-sm) 0 0;
+  font-size: var(--text-md);
+  color: var(--text-soft);
+}
+
+.feature-demo {
+  display: inline-block;
+  margin-top: var(--space-sm);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+@media (max-width: 640px) {
+  .demo-caption { font-size: var(--text-base); }
+}
