@@ -650,6 +650,86 @@ final class HybridFrameRepositoryTests: XCTestCase {
         XCTAssertEqual(timeline.map(\.frame.id), [anchor.id])
     }
 
+    /// Opening the overlay reuses durable rows it already read, and after
+    /// every durable write or failed write the snapshot equals a fresh read.
+    func testSnapshotLeaseReusesDurableTimelineAndMatchesFreshReadAfterEveryWrite() async throws {
+        let store = try FrameStore(directory: directory)
+        let durable = HybridDurableRepositoryProbe(base: DiskFrameRepository(frameStore: store))
+        let repository = HybridFrameRepository(durableRepository: durable, byteCap: 32)
+        let displayID = UUID()
+        let session = try await repository.beginCaptureSession(at: Date(timeIntervalSince1970: 0))
+
+        func snapshotDurableReads(_ step: String) async -> Int {
+            let readsBefore = await durable.capturedStorageReadCounts().orderedTimeline
+            let snapshot = await repository.acquireCurrentTimelineSnapshotLease()
+            let reads = await durable.capturedStorageReadCounts().orderedTimeline - readsBefore
+            let fresh = await repository.orderedTimeline()
+            _ = await snapshot.lease.release()
+            XCTAssertEqual(snapshot.entries, fresh, step)
+            return reads
+        }
+        func capture(
+            _ timestamp: TimeInterval,
+            _ byte: UInt8,
+            count: Int = 8,
+            hash: UInt64
+        ) async throws {
+            _ = try await repository.recordEncodedCapture(
+                makeFrame(at: timestamp, displayID: displayID, hash: hash),
+                jpegData: Data(repeating: byte, count: count)
+            )
+        }
+
+        try await capture(0, 1, hash: 1)
+        var reads = await snapshotDurableReads("first open")
+        XCTAssertEqual(reads, 1)
+
+        try await capture(1, 2, hash: 7)
+        try await capture(6, 3, hash: 9)
+        // An exact duplicate past the mirrored checkpoint interval, then a
+        // payload larger than the ring, which spills straight to disk.
+        try await capture(40, 3, hash: 9)
+        try await capture(41, 4, count: 40, hash: 11)
+        let counts = await durable.capturedMutationCallCounts()
+        XCTAssertGreaterThan(counts.checkpointPromotedSpan, 0)
+        XCTAssertGreaterThanOrEqual(counts.promoteVolatileEntry, 3)
+        reads = await snapshotDurableReads("promotions, checkpoint and spill")
+        XCTAssertEqual(reads, 0, "Repeat opens must not re-read durable history")
+        // With the ring emptied, only cached durable rows can supply the snapshot.
+        _ = await repository.respondToMemoryPressure(.critical)
+        reads = await snapshotDurableReads("durable rows without the ring")
+        XCTAssertEqual(reads, 0)
+
+        let timelineBeforePrune = await repository.orderedTimeline()
+        let oldest = try XCTUnwrap(timelineBeforePrune.first)
+        _ = try await repository.pruneSpans(ids: [oldest.span.id])
+        reads = await snapshotDurableReads("prune")
+        XCTAssertEqual(reads, 0)
+
+        await durable.failNextPrune()
+        let timelineBeforeFailedPrune = await repository.orderedTimeline()
+        let next = try XCTUnwrap(timelineBeforeFailedPrune.first)
+        _ = try? await repository.pruneSpans(ids: [next.span.id])
+        reads = await snapshotDurableReads("failed prune")
+        XCTAssertEqual(reads, 1, "A failed durable write must force a re-read")
+
+        let promotionsSoFar = await durable.capturedMutationCallCounts().promoteVolatileEntry
+        await durable.failPromotionCalls([promotionsSoFar + 1])
+        try? await capture(50, 5, hash: 13)
+        reads = await snapshotDurableReads("failed promotion")
+        XCTAssertEqual(reads, 1)
+
+        _ = try await repository.endCaptureSession(id: session.id, reason: .paused)
+        reads = await snapshotDurableReads("session end")
+        XCTAssertEqual(reads, 0)
+
+        try await repository.clear()
+        reads = await snapshotDurableReads("clear")
+        XCTAssertEqual(reads, 1)
+        let cleared = await repository.orderedTimeline()
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
     func testPruningVolatileSpanUsesTargetedDurableReferenceLookup() async throws {
         let store = try FrameStore(directory: directory)
         let durable = HybridDurableRepositoryProbe(base: DiskFrameRepository(frameStore: store))

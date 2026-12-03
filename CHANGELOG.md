@@ -6,6 +6,7 @@ All notable changes to JustNow will be documented in this file.
 
 ### Changed
 - Update search results as you type instead of after a pause, so most searches show results in a few hundredths of a second. Searches with accented or non-Latin letters still wait for a pause in typing.
+- Open rewind faster with a long history: JustNow no longer rereads every saved frame each time it opens.
 
 ## [1.5.8] - 2026-12-03
 
