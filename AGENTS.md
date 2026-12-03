@@ -19,7 +19,7 @@ Prefer simple, forward-moving implementations while preserving users' settings a
 
 - Screen history and OCR data live under `~/Library/Application Support/JustNow/`. Treat images, recognised text, databases and WAL/SHM/journal sidecars, recovery copies, exports, logs, and credentials as sensitive. Do not expose them in commits, uploads, screenshots, or tool output.
 - Use synthetic images and injected temporary storage for tests. Never delete, migrate, or reset live user data or TCC to make a check pass; obtain specific authorization for live-data operations.
-- Preserve owner-only storage, backup exclusion, no-content diagnostics, and first-launch permission behavior. TCC recovery is conditional and user-assisted, not routine cleanup. The one exception is seeding permissions in a disposable VM, such as an Amp Mac satellite, with `Scripts/seed-disposable-vm-permissions.sh`; see [local development](Docs/local-development.md#unattended-permissions-on-an-amp-mac-satellite). Never run it on a Mac that holds personal data.
+- Preserve owner-only storage, backup exclusion, no-content diagnostics, and first-launch permission behavior. TCC recovery is conditional and user-assisted, not routine cleanup. The one exception is seeding permissions on an Amp Mac satellite, a disposable VM, with `Scripts/seed-disposable-vm-permissions.sh`; see [local development](Docs/local-development.md#unattended-permissions-on-an-amp-mac-satellite). Never run it on a Mac that holds personal data.
 - Keep credentials out of git and logs. Credential-file presence is not permission to execute/source its contents or use signing services outside the authorized task.
 
 ## Verification
