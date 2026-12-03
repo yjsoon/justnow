@@ -4,15 +4,15 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
-### Removed
-- Remove the Search Diagnostics statistics from Settings → Capture and the text-grab debug preview from Settings → Rewind. Both were developer aids; search and text grab work as before.
-- Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.
-
 ## [1.5.8] - 2026-12-03
 
 ### Changed
 - Ask macOS for Screen Recording permission the first time JustNow launches without it, so JustNow is already in the Screen & System Audio Recording list and you only turn it on. macOS 27.3 moves privacy settings towards choosing the requesting app from a list, which makes dragging an app in less dependable. Later launches without permission still show JustNow's own steps.
 - Dock the Screen Recording guide beside System Settings instead of over the app list, so it no longer covers the + button. It now leads with turning JustNow on, and still offers JustNow to drag in.
+
+### Removed
+- Remove the Search Diagnostics statistics from Settings → Capture and the text-grab debug preview from Settings → Rewind. Both were developer aids; search and text grab work as before.
+- Stop writing aggregate capture and storage measurements (frame counts, data sizes, queue lengths) to the diagnostics log.
 
 ### Fixed
 - Launch on macOS 15 again. Since 1.5.0, JustNow quit at launch on macOS 15 because it required a screenshot API that only exists on macOS 26 and later.
