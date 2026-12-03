@@ -30,7 +30,7 @@ This repo carries the macOS app and its static public site: product page, releas
 
 The [Release action](../.github/workflows/release.yml) automates app packaging, GitHub release publication, signed Sparkle feed generation, and production Cloudflare Pages deployment on a stable `vX.Y.Z` tag push. It verifies the existing Sparkle key, exact uploaded assets, forward-moving build number, Cloudflare target, and public site/feed. See [Actions setup and operation](release-and-distribution.md#github-actions-setup) for secrets, notes, manual build-only checks, and partial-publication recovery. The job does not push generated files; reconcile the successful run's site artifact before deploying checked-in site content separately.
 
-Publishing by hand, for example to recover from a partial CI run, takes these steps:
+Publishing by hand takes these steps. To recover a partial CI run, reuse that run's retained binaries, existing uploaded assets and generated site instead of rebuilding, as [Actions setup and operation](release-and-distribution.md#github-actions-setup) describes.
 
 1. Build and sign locally; the packaging flow notarises and staples the app before zipping it, then notarises and staples the DMG.
 2. Upload the signed `.zip` and `.dmg` to GitHub Releases.

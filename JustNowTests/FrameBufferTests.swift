@@ -2404,8 +2404,11 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(image, timestamp: base.addingTimeInterval(10), display: nil)
         await buffer.flushCaches()
 
-        // Had the queued async captures run, the span would start at `base`.
-        XCTAssertEqual(buffer.getFrames().map(\.timestamp), [base.addingTimeInterval(10)])
+        // Had the queued async captures run, the span would start at `base`
+        // and the sync capture would only extend it.
+        let entries = buffer.getTimelineEntries()
+        XCTAssertEqual(entries.map(\.span.startedAt), [base.addingTimeInterval(10)])
+        XCTAssertEqual(entries.map(\.span.observationCount), [1])
     }
 
     /// A corrupt frame database starts the buffer empty; the init-time text-cache
