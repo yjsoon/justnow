@@ -72,8 +72,8 @@ Run it again after replacing the app: an ad-hoc build's designated requirement i
 xcodebuild build -project JustNow.xcodeproj -scheme JustNow \
   -configuration Release -derivedDataPath build \
   CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual \
-  DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER=""
-ditto build/Build/Products/Release/JustNow.app /Applications/JustNow.app
+  DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" &&
+  ditto build/Build/Products/Release/JustNow.app /Applications/JustNow.app
 ```
 
 Image notes, checked on 2 December 2026:

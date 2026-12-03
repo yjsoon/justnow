@@ -44,13 +44,14 @@ fi
 
 # Grants a TCC service to the code at $4, bound to its designated requirement.
 grant() {
-  local service="$1" client="$2" client_type="$3" code_path="$4" requirement hex
+  local service="$1" client="$2" client_type="$3" code_path="$4" requirement hex quote="'"
   requirement="$(codesign -dr - "${code_path}" 2>/dev/null | sed -n 's/^.*designated => //p')"
   [ -n "${requirement}" ] || fail "no designated requirement for ${code_path}."
   hex="$(printf '%s\n' "${requirement}" | csreq -r- -b /dev/stdout | xxd -p | tr -d '\n')"
+  # A client path may contain an apostrophe; SQLite string literals double it.
   sudo sqlite3 "${TCC_DB}" "INSERT OR REPLACE INTO access
     (service, client, client_type, auth_value, auth_reason, auth_version, csreq, indirect_object_identifier, flags)
-    VALUES ('${service}', '${client}', ${client_type}, 2, 4, 1, X'${hex}', 'UNUSED', 0);"
+    VALUES ('${service}', '${client//${quote}/${quote}${quote}}', ${client_type}, 2, 4, 1, X'${hex}', 'UNUSED', 0);"
 }
 
 grant kTCCServiceScreenCapture "${BUNDLE_ID}" 0 "${APP_PATH}"
