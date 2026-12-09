@@ -42,6 +42,79 @@ func key(_ code: Int, _ flags: CGEventFlags = []) throws {
     for (modifier, flag) in modifiers.reversed() { held.remove(flag); try post(modifier, false, held) }
 }
 
+func center(of element: AXUIElement) -> CGPoint? {
+    guard let posValue = attribute(element, kAXPositionAttribute),
+          let sizeValue = attribute(element, kAXSizeAttribute) else { return nil }
+    var origin = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(posValue as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(sizeValue as! AXValue, .cgSize, &size) else { return nil }
+    return CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+}
+
+func click(_ point: CGPoint) throws {
+    for (type, delay) in [(CGEventType.mouseMoved, 50_000 as useconds_t),
+                          (.leftMouseDown, 50_000),
+                          (.leftMouseUp, 80_000)] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                  mouseCursorPosition: point, mouseButton: .left) else {
+            throw SmokeFailure("Could not create mouse event.")
+        }
+        event.post(tap: .cghidEventTap)
+        usleep(delay)
+    }
+}
+
+func findElement(_ element: AXUIElement, _ predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+    if predicate(element) { return element }
+    let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    for child in children {
+        if let match = findElement(child, predicate) { return match }
+    }
+    return nil
+}
+
+func verifyRunningAppCode(_ app: NSRunningApplication, expectedCDHashHex hex: String) throws {
+    var code: SecCode?
+    var sameCode: SecRequirement?
+    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
+                                         [], &code) == errSecSuccess, let code,
+          SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, [], &sameCode) == errSecSuccess,
+          let sameCode, SecCodeCheckValidity(code, [], sameCode) == errSecSuccess else {
+        throw SmokeFailure("The running JustNow isn't the build in /Applications. Quit and relaunch it.")
+    }
+}
+
+func verifyPrivacy(markers: [Int]) throws {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let storageURL = home.appendingPathComponent("Library/Application Support/JustNow", isDirectory: true)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: storageURL.path, isDirectory: &isDir), isDir.boolValue else {
+        throw SmokeFailure("Expected storage directory at ~/Library/Application Support/JustNow.")
+    }
+    let attrs = try FileManager.default.attributesOfItem(atPath: storageURL.path)
+    guard let perms = attrs[.posixPermissions] as? NSNumber, (perms.uint16Value & 0o777) == 0o700 else {
+        throw SmokeFailure("Storage directory permissions are not owner-only 0700.")
+    }
+    let resourceValues = try storageURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    guard resourceValues.isExcludedFromBackup == true else {
+        throw SmokeFailure("Storage directory is not excluded from Time Machine backups.")
+    }
+
+    let logsDir = home.appendingPathComponent("Library/Logs/JustNow", isDirectory: true)
+    let logURL = logsDir.appendingPathComponent("diagnostics.log")
+    guard FileManager.default.fileExists(atPath: logURL.path) else {
+        throw SmokeFailure("Expected diagnostics.log at ~/Library/Logs/JustNow/diagnostics.log.")
+    }
+    let rotatedURL = logsDir.appendingPathComponent("diagnostics.log.1")
+    for url in [logURL, rotatedURL] where FileManager.default.fileExists(atPath: url.path) {
+        let contents = try String(contentsOf: url, encoding: .utf8)
+        for marker in markers where contents.contains(String(marker)) {
+            throw SmokeFailure("Synthetic marker leaked into \(url.lastPathComponent).")
+        }
+    }
+}
+
 func run() throws {
     var virtualized: Int32 = 0
     var size = MemoryLayout.size(ofValue: virtualized)
@@ -55,7 +128,7 @@ func run() throws {
         throw SmokeFailure("Grant Accessibility to the driver’s terminal in the disposable VM, then retry.")
     }
     let installed = NSRunningApplication.runningApplications(withBundleIdentifier: "sg.tk.JustNow")
-    guard installed.count == 1, let app = installed.first, app.bundleURL?.path == "/Applications/JustNow.app" else {
+    guard installed.count == 1, var app = installed.first, app.bundleURL?.path == "/Applications/JustNow.app" else {
         throw SmokeFailure("Start the signed /Applications/JustNow.app in the disposable VM first.")
     }
     // Read the installed bundle's signed identity, then require the running process to carry the
@@ -71,21 +144,14 @@ func run() throws {
         throw SmokeFailure("Could not read the installed JustNow code signature.")
     }
     let hex = cdhash.map { String(format: "%02x", $0) }.joined()
-    var code: SecCode?
-    var sameCode: SecRequirement?
-    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
-                                         [], &code) == errSecSuccess, let code,
-          SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, [], &sameCode) == errSecSuccess,
-          let sameCode, SecCodeCheckValidity(code, [], sameCode) == errSecSuccess else {
-        throw SmokeFailure("The running JustNow isn't the build in /Applications. Quit and relaunch it.")
-    }
+    try verifyRunningAppCode(app, expectedCDHashHex: hex)
     let version = info["CFBundleShortVersionString"] as? String ?? "?"
     let team = signing[kSecCodeInfoTeamIdentifier as String] as? String ?? "none (ad-hoc)"
     print("Testing JustNow \(version) (\(info["CFBundleVersion"] as? String ?? "?")), team \(team), CDHash \(hex)")
     if arguments.count == 3, version != arguments[2] {
         throw SmokeFailure("Expected JustNow \(arguments[2]) but the running app is \(version).")
     }
-    let ax = AXUIElementCreateApplication(app.processIdentifier)
+    var ax = AXUIElementCreateApplication(app.processIdentifier)
     func windows() throws -> [AXUIElement] {
         guard !app.isTerminated, let windows = attribute(ax, kAXWindowsAttribute) as? [AXUIElement] else {
             throw SmokeFailure("Lost access to the running JustNow app.")
@@ -146,22 +212,14 @@ func run() throws {
                 attribute($0, kAXValueAttribute) as? String == String(number) }
         }
     }
-
-    for phase in 1...2 {
-        // Disjoint ranges: neither the first capture nor a previous query can supply phase two.
-        let marker = phase * 100_000_000 + Int.random(in: 10_000_000..<99_999_999)
-        label.stringValue = "Rewind \(marker)"
-        window.backgroundColor = phase == 1 ? .white : .darkGray
-        label.textColor = phase == 1 ? .black : .white
-        label.sizeToFit()
-        label.setFrameOrigin(NSPoint(x: (screen.frame.width - label.frame.width) / 2,
-                                     y: screen.frame.height * (phase == 1 ? 0.6 : 0.35)))
-        fixture.activate(ignoringOtherApps: true)
-        window.orderFrontRegardless()
-        window.display()
-        try wait("Fixture did not become active.") { fixture.isActive }
-        // Leave the marker visible across the normal capture, durable-anchor and OCR cadences.
-        pump(until: Date(timeIntervalSinceNow: 20))
+    func hasSearchHits() throws -> Bool {
+        try shows { element in
+            guard attribute(element, kAXRoleAttribute) as? String == kAXStaticTextRole,
+                  let value = attribute(element, kAXValueAttribute) as? String else { return false }
+            return value.range(of: #"^[1-9][0-9]* found\b"#, options: .regularExpression) != nil
+        }
+    }
+    func openOverlayAndFocusSearch() throws {
         try key(kVK_ANSI_J, [.maskCommand, .maskAlternate])
         try wait("Global ⌘⌥J did not open rewind.") { try app.isActive && hasOpenSearchButton() }
         if try shows({ attribute($0, kAXValueAttribute) as? String == "No frames captured yet" }) {
@@ -172,25 +230,155 @@ func run() throws {
             try shows { attribute($0, kAXRoleAttribute) as? String == kAXTextFieldRole &&
                 attribute($0, kAXFocusedAttribute) as? Bool == true }
         }
-        // Start with a never-displayed marker. Neither an old result nor a generic success badge can pass.
-        try search(Int.random(in: 710_000_000..<799_999_999))
-        try wait("Absent marker did not produce No matches found.") {
-            try shows { attribute($0, kAXValueAttribute) as? String == "No matches found" }
-        }
-        try search(marker)
-        try wait("Phase \(phase): captured marker was not found.", seconds: 45) {
-            try shows { element in
-                guard attribute(element, kAXRoleAttribute) as? String == kAXStaticTextRole,
-                      let value = attribute(element, kAXValueAttribute) as? String else { return false }
-                return value.range(of: #"^[1-9][0-9]* found\b"#, options: .regularExpression) != nil
-            }
-        }
+    }
+    func dismissSearchAndOverlay() throws {
         try overlayKey(kVK_Escape)
         try wait("Escape did not close search.", until: hasOpenSearchButton)
         try overlayKey(kVK_Escape)
         try wait("Escape did not dismiss rewind.") { try windows().isEmpty }
+    }
+    func showMarker(_ marker: Int, background: NSColor, text: NSColor, yRatio: CGFloat, seconds: TimeInterval) throws {
+        label.stringValue = "Rewind \(marker)"
+        window.backgroundColor = background
+        label.textColor = text
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: (screen.frame.width - label.frame.width) / 2,
+                                     y: screen.frame.height * yRatio))
+        fixture.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        window.display()
+        try wait("Fixture did not become active.") { fixture.isActive }
+        pump(until: Date(timeIntervalSinceNow: seconds))
+    }
+    func statusExtrasMenuBar() throws -> AXUIElement {
+        guard !app.isTerminated, let raw = attribute(ax, "AXExtrasMenuBar") else {
+            throw SmokeFailure("Could not access JustNow status menu bar.")
+        }
+        return raw as! AXUIElement
+    }
+    func statusMenuHasItem(titled title: String) throws -> Bool {
+        let extras = try statusExtrasMenuBar()
+        return findElement(extras) { attribute($0, kAXTitleAttribute) as? String == title } != nil
+    }
+    func clickStatusMenuItem(titled title: String) throws {
+        window.orderOut(nil)
+        // Wait for the menu bar to finish unhiding after a fullscreen overlay dismisses.
+        pump(until: Date(timeIntervalSinceNow: 0.6))
+        let extras = try statusExtrasMenuBar()
+        guard let barItem = (attribute(extras, kAXChildrenAttribute) as? [AXUIElement])?.first,
+              let barPoint = center(of: barItem) else {
+            throw SmokeFailure("Could not locate JustNow status bar icon.")
+        }
+        try click(barPoint)
+        pump(until: Date(timeIntervalSinceNow: 0.35))
+        var targetPoint: CGPoint?
+        try wait("Status menu did not expose \(title).") {
+            guard let menuItem = findElement(extras, { attribute($0, kAXTitleAttribute) as? String == title }),
+                  let pt = center(of: menuItem), pt.y > 24 else { return false }
+            targetPoint = pt
+            return true
+        }
+        try click(targetPoint!)
+    }
+
+    var allMarkers: [Int] = []
+
+    for phase in 1...2 {
+        // Disjoint ranges: neither the first capture nor a previous query can supply phase two.
+        let marker = phase * 100_000_000 + Int.random(in: 10_000_000..<99_999_999)
+        let absent = Int.random(in: 710_000_000..<799_999_999)
+        allMarkers.append(contentsOf: [marker, absent])
+        // Leave the marker visible across the normal capture, durable-anchor and OCR cadences.
+        try showMarker(marker,
+                       background: phase == 1 ? .white : .darkGray,
+                       text: phase == 1 ? .black : .white,
+                       yRatio: phase == 1 ? 0.6 : 0.35,
+                       seconds: 20)
+        try openOverlayAndFocusSearch()
+        // Start with a never-displayed marker. Neither an old result nor a generic success badge can pass.
+        try search(absent)
+        try wait("Absent marker did not produce No matches found.") {
+            try shows { attribute($0, kAXValueAttribute) as? String == "No matches found" }
+        }
+        try search(marker)
+        try wait("Phase \(phase): captured marker was not found.", seconds: 45, until: hasSearchHits)
+        try dismissSearchAndOverlay()
         print("PASS phase \(phase): capture → global shortcut → search miss and hit → dismiss")
     }
+
+    // Privacy check: owner-only storage, Time Machine exclusion, and no markers in diagnostics.log.
+    try verifyPrivacy(markers: allMarkers)
+    print("PASS privacy: 0700 storage, Time Machine excluded, no markers in diagnostics.log")
+
+    // Pause / resume check: paused marker must NOT be captured; resumed marker MUST be captured.
+    try clickStatusMenuItem(titled: "Pause Recording")
+    try wait("Pause Recording did not switch menu to Resume Recording / Capture: Paused (User).") {
+        try statusMenuHasItem(titled: "Resume Recording") && statusMenuHasItem(titled: "Capture: Paused (User)")
+    }
+    let pausedMarker = 300_000_000 + Int.random(in: 10_000_000..<99_999_999)
+    allMarkers.append(pausedMarker)
+    try showMarker(pausedMarker, background: .systemIndigo, text: .white, yRatio: 0.5, seconds: 15)
+    try openOverlayAndFocusSearch()
+    try search(pausedMarker)
+    try wait("Paused marker should not have been captured.") {
+        try shows { attribute($0, kAXValueAttribute) as? String == "No matches found" }
+    }
+    try dismissSearchAndOverlay()
+
+    try clickStatusMenuItem(titled: "Resume Recording")
+    try wait("Resume Recording did not restore Pause Recording / Capture: Active.", seconds: 15) {
+        try statusMenuHasItem(titled: "Pause Recording") && statusMenuHasItem(titled: "Capture: Active")
+    }
+    let resumedMarker = 400_000_000 + Int.random(in: 10_000_000..<99_999_999)
+    allMarkers.append(resumedMarker)
+    try showMarker(resumedMarker, background: .systemTeal, text: .black, yRatio: 0.45, seconds: 20)
+    try openOverlayAndFocusSearch()
+    try search(resumedMarker)
+    try wait("Resumed marker was not captured after resuming.", seconds: 45, until: hasSearchHits)
+    try dismissSearchAndOverlay()
+    print("PASS pause/resume: paused marker absent, resumed marker captured and found")
+
+    // Graceful quit + relaunch durability check: pre-quit marker must survive restart.
+    window.orderOut(nil)
+    let oldPID = app.processIdentifier
+    guard app.terminate() else {
+        throw SmokeFailure("Failed to request graceful quit of JustNow.")
+    }
+    try wait("JustNow did not exit gracefully.", seconds: 15) { app.isTerminated }
+
+    let launchConfig = NSWorkspace.OpenConfiguration()
+    var launchedApp: NSRunningApplication?
+    var launchError: Error?
+    let appURL = URL(fileURLWithPath: "/Applications/JustNow.app")
+    NSWorkspace.shared.openApplication(at: appURL, configuration: launchConfig) { running, error in
+        launchedApp = running
+        launchError = error
+    }
+    try wait("JustNow did not relaunch from /Applications.", seconds: 15) {
+        if let launchError { throw SmokeFailure("Relaunch failed: \(launchError)") }
+        if let running = launchedApp, !running.isTerminated, running.processIdentifier != oldPID {
+            return true
+        }
+        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "sg.tk.JustNow")
+            .filter { $0.bundleURL?.path == "/Applications/JustNow.app" && $0.processIdentifier != oldPID }
+        if let first = candidates.first {
+            launchedApp = first
+            return true
+        }
+        return false
+    }
+    app = launchedApp!
+    try verifyRunningAppCode(app, expectedCDHashHex: hex)
+    ax = AXUIElementCreateApplication(app.processIdentifier)
+    try wait("Relaunched JustNow did not become Capture: Active.", seconds: 20) {
+        (try? statusMenuHasItem(titled: "Capture: Active")) == true && (try? windows().isEmpty) == true
+    }
+    try openOverlayAndFocusSearch()
+    try search(resumedMarker)
+    try wait("Pre-quit marker did not survive graceful quit and relaunch.", seconds: 25, until: hasSearchHits)
+    try dismissSearchAndOverlay()
+    try verifyPrivacy(markers: allMarkers)
+    print("PASS relaunch durability: pre-quit marker survived graceful quit and relaunch")
 }
 
 do { try run() } catch {
