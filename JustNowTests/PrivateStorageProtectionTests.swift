@@ -17,6 +17,22 @@ final class PrivateStorageProtectionTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testHostedTestsRedirectDefaultStorageAwayFromLiveStore() throws {
+        XCTAssertNotEqual(
+            PrivateStorageProtection.defaultStorageDirectory.standardizedFileURL,
+            PrivateStorageProtection.liveStorageDirectory.standardizedFileURL
+        )
+        XCTAssertTrue(
+            PrivateStorageProtection.defaultStorageDirectory.path.hasPrefix(
+                FileManager.default.temporaryDirectory.path
+            )
+        )
+        XCTAssertEqual(
+            try FrameStore.defaultStorageDirectory().standardizedFileURL,
+            PrivateStorageProtection.defaultStorageDirectory.standardizedFileURL
+        )
+    }
+
     func testApplySetsOwnerOnlyPermissionsAndExcludesFromBackup() throws {
         PrivateStorageProtection.apply(to: directory)
 

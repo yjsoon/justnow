@@ -321,15 +321,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         let persistentDomain = Bundle.main.bundleIdentifier.flatMap {
             defaults.persistentDomain(forName: $0)
         }
-        let storageDirectoryExists = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first.map {
-            FileManager.default.fileExists(
-                atPath: $0.appendingPathComponent("JustNow", isDirectory: true)
-                    .path(percentEncoded: false)
-            )
-        } ?? false
+        let storageDirectoryExists = FileManager.default.fileExists(
+            atPath: PrivateStorageProtection.defaultStorageDirectory.path(percentEncoded: false)
+        )
 
         AppSettingsMigration.migrateIfNeeded(
             defaults: defaults,

@@ -92,13 +92,7 @@ actor FrameStore {
     private var pendingClearURLs: [URL] = []
 
     static func defaultStorageDirectory() throws -> URL {
-        guard let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first else {
-            throw FrameStoreError.directoryCreationFailed
-        }
-        return appSupport.appendingPathComponent("JustNow", isDirectory: true)
+        PrivateStorageProtection.defaultStorageDirectory
     }
 
     static func recoveryDirectory(in storageURL: URL) -> URL {
@@ -215,7 +209,7 @@ actor FrameStore {
         do {
             return try database.allTimelineEntries()
         } catch {
-            Self.logStorageDiagnostic("Failed to read timeline entries: \(error)")
+            Self.logStorageDiagnostic("Failed to read timeline entries: \(DiagnosticsLogFormat.describe(error))")
             return []
         }
     }
@@ -224,7 +218,7 @@ actor FrameStore {
         do {
             return try database.allSessions()
         } catch {
-            Self.logStorageDiagnostic("Failed to read capture sessions: \(error)")
+            Self.logStorageDiagnostic("Failed to read capture sessions: \(DiagnosticsLogFormat.describe(error))")
             return []
         }
     }
@@ -238,8 +232,8 @@ actor FrameStore {
         displayName: String?,
         insert: (FrameMetadata) throws -> Void
     ) throws -> FrameMetadata {
-        let filename = "\(id.uuidString).jpg"
-        let thumbnailFilename = "\(id.uuidString)_thumb.jpg"
+        let filename = SafePayloadFilename.fullImage(for: id)
+        let thumbnailFilename = SafePayloadFilename.thumbnail(for: id)
         let fullPath = framesURL.appendingPathComponent(filename)
         let thumbnailPath = framesURL.appendingPathComponent(thumbnailFilename)
 
@@ -504,8 +498,8 @@ actor FrameStore {
             id: entry.frame.id,
             timestamp: entry.frame.timestamp,
             hash: entry.frame.hash,
-            filename: "\(entry.frame.id.uuidString).jpg",
-            thumbnailFilename: "\(entry.frame.id.uuidString)_thumb.jpg",
+            filename: .fullImage(for: entry.frame.id),
+            thumbnailFilename: .thumbnail(for: entry.frame.id),
             fileSize: Int64(jpegByteCount),
             displayID: entry.frame.displayID,
             displayName: entry.frame.displayName
@@ -592,7 +586,7 @@ actor FrameStore {
             throw FrameStoreError.fileNotFound(id)
         }
 
-        let ext = (metadata.filename as NSString).pathExtension
+        let ext = metadata.filename.pathExtension
         return try saveEncodedFrameToScreenshotsLocation(sourceData, timestamp: timestamp, fileExtension: ext)
     }
 
@@ -677,7 +671,7 @@ actor FrameStore {
         do {
             return try database.allMetadata()
         } catch {
-            Self.logStorageDiagnostic("Failed to read frame metadata: \(error)")
+            Self.logStorageDiagnostic("Failed to read frame metadata: \(DiagnosticsLogFormat.describe(error))")
             return []
         }
     }
@@ -739,7 +733,7 @@ actor FrameStore {
         do {
             try database.compactAfterClear()
         } catch {
-            Self.logStorageDiagnostic("Clear could not compact the history database: \(error)")
+            Self.logStorageDiagnostic("Clear could not compact the history database: \(DiagnosticsLogFormat.describe(error))")
         }
 
         let cleanupCandidates = pendingClearURLs
@@ -800,7 +794,7 @@ actor FrameStore {
         }
 
         let remainingRows = rows.filter { !missingIDs.contains($0.id) }
-        let knownFiles = Set(remainingRows.flatMap { [$0.filename, $0.thumbnailFilename] })
+        let knownFiles = Set(remainingRows.flatMap { [$0.filename.rawValue, $0.thumbnailFilename.rawValue] })
         let files = try Self.payloadFiles(
             fileManager: fileManager,
             framesURL: framesURL,
@@ -843,7 +837,7 @@ actor FrameStore {
             )
             return DurableFrameStorageSnapshot(statistics: combined)
         } catch {
-            Self.logStorageDiagnostic("Failed to calculate frame statistics: \(error)")
+            Self.logStorageDiagnostic("Failed to calculate frame statistics: \(DiagnosticsLogFormat.describe(error))")
             return DurableFrameStorageSnapshot(statistics: .empty)
         }
     }
@@ -882,7 +876,7 @@ actor FrameStore {
         do {
             try database.checkpoint()
         } catch {
-            Self.logStorageDiagnostic("Failed to checkpoint frame database: \(error)")
+            Self.logStorageDiagnostic("Failed to checkpoint frame database: \(DiagnosticsLogFormat.describe(error))")
         }
     }
 
@@ -1126,10 +1120,8 @@ actor FrameStore {
             guard frame.timestamp.timeIntervalSince1970.isFinite,
                   frame.fileSize >= 0,
                   ids.insert(frame.id).inserted,
-                  FrameStoreFilename.isSafe(frame.filename),
-                  FrameStoreFilename.isSafe(frame.thumbnailFilename),
-                  filenames.insert(FrameStoreFilename.collisionKey(frame.filename)).inserted,
-                  filenames.insert(FrameStoreFilename.collisionKey(frame.thumbnailFilename)).inserted else {
+                  filenames.insert(frame.filename.collisionKey).inserted,
+                  filenames.insert(frame.thumbnailFilename.collisionKey).inserted else {
                 throw FrameStoreError.recovery("Invalid or duplicate legacy frame metadata")
             }
         }
@@ -1275,7 +1267,7 @@ actor FrameStore {
             }
 
             let usableRows = rows.filter { !unusableFrameIDs.contains($0.id) }
-            let knownFiles = Set(usableRows.flatMap { [$0.filename, $0.thumbnailFilename] })
+            let knownFiles = Set(usableRows.flatMap { [$0.filename.rawValue, $0.thumbnailFilename.rawValue] })
             let remainingFiles = try payloadFiles(
                 fileManager: fileManager,
                 framesURL: framesURL,

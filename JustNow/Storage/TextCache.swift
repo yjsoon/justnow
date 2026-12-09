@@ -112,9 +112,7 @@ actor TextCache {
     /// `directory` is injectable so tests can run against a temporary
     /// location instead of the live Application Support store.
     init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil) {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
-        let appDir = directory ?? appSupport.appendingPathComponent("JustNow", isDirectory: true)
+        let appDir = directory ?? PrivateStorageProtection.defaultStorageDirectory
         self.databaseURL = appDir.appendingPathComponent("text_cache.sqlite")
         self.legacyCacheURL = appDir.appendingPathComponent("text_cache.json")
         self.clearHook = clearHook

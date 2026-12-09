@@ -5,12 +5,64 @@
 
 import Foundation
 
+nonisolated struct SafePayloadFilename: RawRepresentable, Hashable, Codable, Sendable, CustomStringConvertible {
+    let rawValue: String
+
+    init?(rawValue: String) {
+        guard FrameStoreFilename.isSafe(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let valid = SafePayloadFilename(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsafe frame payload filename"
+            )
+        }
+        self = valid
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    var collisionKey: String {
+        FrameStoreFilename.collisionKey(rawValue)
+    }
+
+    var pathExtension: String {
+        (rawValue as NSString).pathExtension
+    }
+
+    var description: String {
+        rawValue
+    }
+
+    static func fullImage(for id: UUID) -> SafePayloadFilename {
+        SafePayloadFilename(rawValue: "\(id.uuidString).jpg")!
+    }
+
+    static func thumbnail(for id: UUID) -> SafePayloadFilename {
+        SafePayloadFilename(rawValue: "\(id.uuidString)_thumb.jpg")!
+    }
+}
+
+extension URL {
+    nonisolated func appendingPathComponent(_ filename: SafePayloadFilename) -> URL {
+        appendingPathComponent(filename.rawValue)
+    }
+}
+
 nonisolated struct FrameMetadata: Codable, Identifiable, Sendable {
     let id: UUID
     let timestamp: Date
     let hash: UInt64
-    let filename: String
-    let thumbnailFilename: String
+    let filename: SafePayloadFilename
+    let thumbnailFilename: SafePayloadFilename
     let fileSize: Int64
     /// Stable display identifier. Nil for frames captured before multi-display support;
     /// treated as belonging to the primary display when surfaced.
