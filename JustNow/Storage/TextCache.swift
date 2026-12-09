@@ -338,7 +338,7 @@ actor TextCache {
     /// Throws when the store is unavailable or a query fails; a genuine empty
     /// match is a successful empty result, never an error.
     func searchFrameIDs(matching query: String, limit: Int, since: Date? = nil) async throws -> [UUID] {
-        guard limit > 0 else {
+        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
         }
         try Task.checkCancellation()

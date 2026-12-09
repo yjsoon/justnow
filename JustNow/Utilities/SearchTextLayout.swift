@@ -24,31 +24,53 @@ nonisolated struct SearchTextLayout: Codable, Sendable {
         case lines = "indexedLines"
     }
 
+    /// Keeps combining marks attached to their base letters, matching FTS5
+    /// `unicode61 remove_diacritics 2` instead of splitting words at diacritics.
+    private static let tokenSeparators = CharacterSet.alphanumerics
+        .union(.nonBaseCharacters)
+        .inverted
+
+    private struct QueryToken {
+        let raw: String
+        let compatibilityFolded: String
+        let isNonASCII: Bool
+    }
+
     var isEmpty: Bool {
         lines.isEmpty
     }
 
     func highlightRects(matching query: String) -> [CGRect] {
-        let queryTokens = SearchQueryTokeniser.tokens(from: query)
-        let lowercasedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !queryTokens.isEmpty else {
-            guard !lowercasedQuery.isEmpty else { return [] }
+        let rawTokens = query
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTokens.isEmpty else {
+            guard !trimmedQuery.isEmpty else { return [] }
             return lines.compactMap { line in
-                line.text.lowercased().contains(lowercasedQuery) ? line.rect : nil
+                Self.containsLiteralMatch(in: line.text, needle: trimmedQuery) ? line.rect : nil
             }
+        }
+
+        let queryTokens = rawTokens.map { token in
+            QueryToken(
+                raw: token,
+                compatibilityFolded: token.decomposedStringWithCompatibilityMapping,
+                // Classify before case folding so characters like K (U+212A)
+                // stay aligned with TextCache's Unicode fallback path.
+                isNonASCII: !token.allSatisfy(\.isASCII)
+            )
         }
 
         var rects: [CGRect] = []
         rects.reserveCapacity(lines.count)
 
         // Single pass: collect word-level rects when we can, fall back to the
-        // line rect when the query matches the line as a whole. Each word and
-        // line is tokenised at most once per call.
+        // line rect when the query matches the line as a whole.
         for line in lines {
             var lineHasWordHit = false
             for word in line.words {
-                let wordTokens = SearchQueryTokeniser.tokens(from: word.text)
-                guard tokensMatch(wordTokens, anyOf: queryTokens) else { continue }
+                guard Self.textMatches(word.text, anyOf: queryTokens) else { continue }
                 rects.append(word.rect)
                 lineHasWordHit = true
             }
@@ -57,8 +79,7 @@ nonisolated struct SearchTextLayout: Codable, Sendable {
                 continue
             }
 
-            let lineTokens = SearchQueryTokeniser.tokens(from: line.text)
-            if tokensMatch(lineTokens, anyOf: queryTokens) {
+            if Self.textMatches(line.text, anyOf: queryTokens) {
                 rects.append(line.rect)
             }
         }
@@ -67,26 +88,82 @@ nonisolated struct SearchTextLayout: Codable, Sendable {
             return rects
         }
 
-        // Last-resort substring match (catches queries that tokenise empty,
-        // e.g. punctuation-only or whitespace-only highlights from FTS).
-        guard !lowercasedQuery.isEmpty else { return [] }
+        // Last-resort literal fallback when non-ASCII tokens span combining
+        // sequences or script boundaries that split differently in OCR boxes.
+        guard queryTokens.contains(where: \.isNonASCII), !trimmedQuery.isEmpty else {
+            return []
+        }
 
         return lines.compactMap { line in
-            line.text.lowercased().contains(lowercasedQuery) ? line.rect : nil
+            Self.containsLiteralMatch(in: line.text, needle: trimmedQuery) ? line.rect : nil
         }
     }
 
-    private func tokensMatch(_ candidateTokens: [String], anyOf queryTokens: [String]) -> Bool {
-        for candidate in candidateTokens {
-            for query in queryTokens {
-                // FTS accepts accent-insensitive prefixes. Non-ASCII queries
-                // also support substring search for unsegmented text. Match
-                // each word here: a hit elsewhere must not suppress its box.
-                if candidate.range(of: query, options: [.anchored, .diacriticInsensitive]) != nil
-                    || (query.contains { !$0.isASCII } && candidate.contains(query)) {
+    private static func textMatches(_ text: String, anyOf queryTokens: [QueryToken]) -> Bool {
+        let candidateTokens = text
+            .components(separatedBy: tokenSeparators)
+            .filter { !$0.isEmpty }
+
+        for query in queryTokens {
+            if query.isNonASCII, containsLiteralMatch(in: text, needle: query.raw) {
+                return true
+            }
+            for candidate in candidateTokens {
+                if candidate.range(
+                    of: query.raw,
+                    options: [.anchored, .caseInsensitive, .diacriticInsensitive]
+                ) != nil {
+                    return true
+                }
+                let foldedCandidate = candidate.decomposedStringWithCompatibilityMapping
+                if foldedCandidate.range(
+                    of: query.compatibilityFolded,
+                    options: [.anchored, .caseInsensitive, .diacriticInsensitive]
+                ) != nil {
                     return true
                 }
             }
+        }
+        return false
+    }
+
+    /// Matches TextCache's Foundation `.caseInsensitive` check as well as
+    /// SQLite's scalar-level `instr(lower(text), lower(query))` fallback
+    /// (for example matching `"👨"` inside a ZWJ family emoji or `"ह"` inside `"हिंदी"`).
+    private static func containsLiteralMatch(in text: String, needle: String) -> Bool {
+        if text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+            return true
+        }
+        let foldedText = text.decomposedStringWithCompatibilityMapping
+        let foldedNeedle = needle.decomposedStringWithCompatibilityMapping
+        if foldedText.range(of: foldedNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+            return true
+        }
+        return containsUnicodeScalars(
+            in: text.lowercased().unicodeScalars,
+            needle: needle.lowercased().unicodeScalars
+        )
+    }
+
+    private static func containsUnicodeScalars(
+        in haystack: String.UnicodeScalarView,
+        needle: String.UnicodeScalarView
+    ) -> Bool {
+        let needleScalars = Array(needle)
+        guard !needleScalars.isEmpty else { return false }
+        let haystackScalars = Array(haystack)
+        guard needleScalars.count <= haystackScalars.count else { return false }
+
+        let limit = haystackScalars.count - needleScalars.count
+        for start in 0...limit {
+            var matched = true
+            for offset in 0..<needleScalars.count {
+                if haystackScalars[start + offset] != needleScalars[offset] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
         }
         return false
     }
