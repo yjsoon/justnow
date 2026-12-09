@@ -535,7 +535,7 @@ class FrameBuffer {
         var candidates: [TimelineEntry]
         if let maximumAge {
             let cutoff = now.addingTimeInterval(-maximumAge)
-            candidates = sourceEntries.filter { timelineSpanBounds(for: $0).end >= cutoff }
+            candidates = sourceEntries.filter { $0.span.observedThroughAt >= cutoff }
         } else {
             candidates = sourceEntries
         }
@@ -553,7 +553,7 @@ class FrameBuffer {
 
         for entry in candidates {
             let displayKey = CaptureDisplayKey(entry.span.displayID)
-            let age = now.timeIntervalSince(timelineSpanBounds(for: entry).end)
+            let age = now.timeIntervalSince(entry.span.observedThroughAt)
 
             // Keep every logical span in the recent window.
             if age <= recentWindow {
@@ -1151,7 +1151,7 @@ class FrameBuffer {
         // metadata from logical spans; no image decode or recognition occurs.
         var latestObservationByFrameID: [UUID: Date] = [:]
         for entry in timelineEntries {
-            let timestamp = timelineSpanBounds(for: entry).end
+            let timestamp = entry.span.observedThroughAt
             if timestamp > (latestObservationByFrameID[entry.frame.id] ?? .distantPast) {
                 latestObservationByFrameID[entry.frame.id] = timestamp
             }
@@ -1419,7 +1419,7 @@ class FrameBuffer {
         let retentionFrames = timelineEntries.map { entry in
             StoredFrame(
                 id: entry.span.id,
-                timestamp: timelineSpanBounds(for: entry).end,
+                timestamp: entry.span.observedThroughAt,
                 hash: entry.frame.hash,
                 displayID: entry.span.displayID,
                 displayName: entry.span.displayName
@@ -1518,7 +1518,7 @@ class FrameBuffer {
                   await textCache.hasCachedRecord(for: frameID) else { continue }
             let timestamp = timelineEntries.lazy
                 .filter { $0.frame.id == frameID }
-                .map { timelineSpanBounds(for: $0).end }
+                .map(\.span.observedThroughAt)
                 .max()
             if let timestamp {
                 cacheTimestamps[frameID] = max(cacheTimestamps[frameID] ?? .distantPast, timestamp)
@@ -1575,10 +1575,8 @@ class FrameBuffer {
     private func rebuildBrowsingProjection() {
         frames = timelineEntries
             .sorted {
-                let lhsEnd = timelineSpanBounds(for: $0).end
-                let rhsEnd = timelineSpanBounds(for: $1).end
-                if lhsEnd != rhsEnd {
-                    return lhsEnd < rhsEnd
+                if $0.span.observedThroughAt != $1.span.observedThroughAt {
+                    return $0.span.observedThroughAt < $1.span.observedThroughAt
                 }
                 return persistedOrderPrecedes($0, $1)
             }
@@ -1594,10 +1592,8 @@ class FrameBuffer {
     }
 
     private func timelineEntryPrecedes(_ lhs: TimelineEntry, _ rhs: TimelineEntry) -> Bool {
-        let lhsStart = timelineSpanBounds(for: lhs).start
-        let rhsStart = timelineSpanBounds(for: rhs).start
-        if lhsStart != rhsStart {
-            return lhsStart < rhsStart
+        if lhs.span.startedAt != rhs.span.startedAt {
+            return lhs.span.startedAt < rhs.span.startedAt
         }
         return persistedOrderPrecedes(lhs, rhs)
     }
@@ -1612,7 +1608,7 @@ class FrameBuffer {
         for entry in timelineEntries {
             recordAcceptedObservation(
                 hash: entry.frame.hash,
-                timestamp: timelineSpanBounds(for: entry).end,
+                timestamp: entry.span.observedThroughAt,
                 displayID: entry.span.displayID
             )
         }
@@ -1627,7 +1623,7 @@ class FrameBuffer {
     private static func browsingFrame(from entry: TimelineEntry) -> StoredFrame {
         StoredFrame(
             id: entry.frame.id,
-            timestamp: timelineSpanBounds(for: entry).end,
+            timestamp: entry.span.observedThroughAt,
             hash: entry.frame.hash,
             displayID: entry.span.displayID,
             displayName: entry.span.displayName ?? entry.frame.displayName

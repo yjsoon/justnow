@@ -1118,9 +1118,7 @@ actor HybridFrameRepository: FrameRepository {
     }
 
     private func timelineOrder(_ lhs: TimelineEntry, _ rhs: TimelineEntry) -> Bool {
-        let lhsStart = timelineSpanBounds(for: lhs).start
-        let rhsStart = timelineSpanBounds(for: rhs).start
-        if lhsStart != rhsStart { return lhsStart < rhsStart }
+        if lhs.span.startedAt != rhs.span.startedAt { return lhs.span.startedAt < rhs.span.startedAt }
         return lhs.span.id.uuidString < rhs.span.id.uuidString
     }
 

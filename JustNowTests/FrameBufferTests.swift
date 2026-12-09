@@ -1970,47 +1970,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.getFrames().only?.timestamp, recentSpan.span.observedThroughAt)
     }
 
-    func testRollbackSpanUsesNormalisedEndForFiltering() async throws {
-        let now = Date()
-        let physical = StoredFrame(
-            id: UUID(),
-            timestamp: now.addingTimeInterval(-10),
-            hash: 0xAB,
-            displayID: nil,
-            displayName: nil
-        )
-        let rollback = TimelineEntry(
-            span: TimelineSpan(
-                id: UUID(),
-                frameID: physical.id,
-                sessionID: UUID(),
-                startedAt: now.addingTimeInterval(-10),
-                observedThroughAt: now.addingTimeInterval(-3_600),
-                observationCount: 2,
-                displayID: nil,
-                displayName: nil
-            ),
-            frame: physical
-        )
-        let repository = FrameRepositoryProbe(
-            frames: [physical],
-            image: try makeStructuredImage(seed: 183),
-            exportedURL: directory.appendingPathComponent("unused.jpg"),
-            timeline: [rollback]
-        )
-        let buffer = try await FrameBuffer(
-            retentionPolicy: .default24Hours,
-            storageDirectory: directory,
-            diagnosticsLog: nil,
-            frameRepository: repository
-        )
-
-        XCTAssertEqual(
-            buffer.filteredTimelineEntries(from: buffer.getTimelineEntries(), maximumAge: 60, now: now).map(\.span.id),
-            [rollback.span.id]
-        )
-    }
-
     func testFilteredTimelineKeepsRecentCadenceAndCollapsesOlderNearDuplicates() async throws {
         let now = Date()
         let sessionID = UUID()

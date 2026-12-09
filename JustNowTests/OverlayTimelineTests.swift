@@ -678,9 +678,8 @@ final class OverlayTimelineTests: XCTestCase {
     }
 
     /// The five-minute cutoff is measured from the semantic snapshot time, not
-    /// the drawable end that a future span pushes forward, and a reversed
-    /// (rollback) span is judged by its normalised end.
-    func testFiveMinuteSearchCutoffUsesSemanticNowAndNormalisedSpanEnd() async throws {
+    /// the drawable end that a future span pushes forward.
+    func testFiveMinuteSearchCutoffUsesSemanticNowRatherThanFutureDrawableEnd() async throws {
         let semanticNow = Date(timeIntervalSinceReferenceDate: 10_000)
         let future = makeEntry(
             start: semanticNow.addingTimeInterval(600),
@@ -690,28 +689,28 @@ final class OverlayTimelineTests: XCTestCase {
             start: semanticNow.addingTimeInterval(-220),
             end: semanticNow.addingTimeInterval(-200)
         )
-        let rollback = makeEntry(
-            start: semanticNow.addingTimeInterval(-10),
-            end: semanticNow.addingTimeInterval(-3_600)
+        let olderThanWindow = makeEntry(
+            start: semanticNow.addingTimeInterval(-3_600),
+            end: semanticNow.addingTimeInterval(-3_500)
         )
         let image = try XCTUnwrap(TestImageFactory.makeSolidImage(width: 8, height: 8, level: 90))
-        let repository = OverlayTimelineRepositoryProbe(entries: [recent, future, rollback], image: image)
+        let repository = OverlayTimelineRepositoryProbe(entries: [olderThanWindow, recent, future], image: image)
         let buffer = try await makeBuffer(repository: repository)
-        for entry in [recent, rollback] {
+        for entry in [recent, olderThanWindow] {
             await buffer.textCache.setText(
                 "future-safe needle",
                 for: entry.frame.id,
-                timestamp: timelineSpanBounds(for: entry).end
+                timestamp: entry.span.observedThroughAt
             )
         }
         let viewModel = makeViewModel(
-            entries: [recent, future, rollback],
+            entries: [olderThanWindow, recent, future],
             buffer: buffer,
             referenceDate: semanticNow
         )
 
         XCTAssertEqual(viewModel.semanticReferenceDate, semanticNow)
-        XCTAssertEqual(viewModel.timelineReferenceDate, timelineSpanBounds(for: future).end)
+        XCTAssertEqual(viewModel.timelineReferenceDate, future.span.observedThroughAt)
 
         viewModel.isSearching = true
         viewModel.searchTimeScope = .fiveMinutes
@@ -719,7 +718,7 @@ final class OverlayTimelineTests: XCTestCase {
         viewModel.performSearch(immediately: true)
         try await waitUntil { !viewModel.isSearchLoading }
 
-        XCTAssertEqual(Set(viewModel.searchResults.map(\.span.id)), [recent.span.id, rollback.span.id])
+        XCTAssertEqual(Set(viewModel.searchResults.map(\.span.id)), [recent.span.id])
     }
 
     /// OCR rows are keyed by the physical JPEG, but browsing is keyed by the
@@ -744,7 +743,7 @@ final class OverlayTimelineTests: XCTestCase {
         await buffer.textCache.setText(
             "shared needle",
             for: physicalID,
-            timestamp: timelineSpanBounds(for: recent).end
+            timestamp: recent.span.observedThroughAt
         )
         let viewModel = makeViewModel(
             entries: [old, recent],
@@ -918,7 +917,7 @@ final class OverlayTimelineTests: XCTestCase {
 
         viewModel.switchDisplay(to: displayA)
 
-        XCTAssertEqual(viewModel.timelineReferenceDate, timelineSpanBounds(for: futureA).end)
+        XCTAssertEqual(viewModel.timelineReferenceDate, futureA.span.observedThroughAt)
         XCTAssertEqual(viewModel.timelineEntries.map(\.span.id), [futureA.span.id])
         XCTAssertEqual(viewModel.selectedSpanID, futureA.span.id)
     }
@@ -1302,7 +1301,7 @@ final class OverlayTimelineTests: XCTestCase {
         for entry in entries {
             let id = entry.frame.id.uuidString
             sqlite3_bind_text(primary, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_double(primary, 2, timelineSpanBounds(for: entry).end.timeIntervalSince1970)
+            sqlite3_bind_double(primary, 2, entry.span.observedThroughAt.timeIntervalSince1970)
             sqlite3_bind_text(primary, 3, text, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             XCTAssertEqual(sqlite3_step(primary), SQLITE_DONE)
             sqlite3_reset(primary); sqlite3_clear_bindings(primary)

@@ -984,7 +984,6 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             """
         ) { statement in
             for entry in logicalOverlay {
-                let bounds = timelineSpanBounds(for: entry)
                 guard bindOptionalText(entry.span.displayID?.uuidString, to: statement, index: 1),
                       bindOptionalText(
                           entry.span.displayName ?? entry.frame.displayName,
@@ -994,12 +993,12 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
                       sqlite3_bind_double(
                           statement,
                           3,
-                          bounds.start.timeIntervalSince1970
+                          entry.span.startedAt.timeIntervalSince1970
                       ) == SQLITE_OK,
                       sqlite3_bind_double(
                           statement,
                           4,
-                          bounds.end.timeIntervalSince1970
+                          entry.span.observedThroughAt.timeIntervalSince1970
                       ) == SQLITE_OK,
                       sqlite3_step(statement) == SQLITE_DONE else {
                     throw sqliteError(message: "Failed to insert bounded coverage overlay")
