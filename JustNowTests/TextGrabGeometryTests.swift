@@ -222,4 +222,86 @@ final class TextGrabGeometryTests: XCTestCase {
 
         XCTAssertEqual(displayedRect, CGRect(x: 10, y: 20, width: 27, height: 25))
     }
+
+    func testGeometryOutputsRemainFiniteAndContainedAcrossSeededInputs() throws {
+        var rng = SeededGenerator(seed: 0x6E0A_1234)
+        let tolerance: CGFloat = 0.001
+
+        for iteration in 0..<200 {
+            let imageSize = CGSize(
+                width: CGFloat(Int(rng.next() % 3800) + 20),
+                height: CGFloat(Int(rng.next() % 2100) + 20)
+            )
+            let containerSize = CGSize(
+                width: CGFloat(Int(rng.next() % 2500) + 20),
+                height: CGFloat(Int(rng.next() % 1400) + 20)
+            )
+            let displayed = try XCTUnwrap(
+                TextGrabGeometry.displayedImageRect(for: imageSize, fittedWithin: containerSize)
+            )
+            let containerBounds = CGRect(origin: .zero, size: containerSize).insetBy(dx: -tolerance, dy: -tolerance)
+            XCTAssertTrue(containerBounds.contains(displayed), "displayedImageRect escaped container at \(iteration)")
+
+            let start = CGPoint(
+                x: rng.nextDouble(in: -100...Double(containerSize.width + 100)),
+                y: rng.nextDouble(in: -100...Double(containerSize.height + 100))
+            )
+            let end = CGPoint(
+                x: rng.nextDouble(in: -100...Double(containerSize.width + 100)),
+                y: rng.nextDouble(in: -100...Double(containerSize.height + 100))
+            )
+            let selection = TextGrabGeometry.selectionRect(from: start, to: end, within: displayed)
+            XCTAssertGreaterThanOrEqual(selection.width, 0)
+            XCTAssertGreaterThanOrEqual(selection.height, 0)
+            XCTAssertTrue(displayed.insetBy(dx: -tolerance, dy: -tolerance).contains(selection))
+
+            if let crop = TextGrabGeometry.cropRect(
+                for: selection,
+                displayedImageRect: displayed,
+                imageSize: imageSize,
+                paddingFraction: rng.nextDouble(in: 0...0.5),
+                minimumPadding: rng.nextDouble(in: 0...40)
+            ) {
+                let imageBounds = CGRect(origin: .zero, size: imageSize)
+                XCTAssertTrue(imageBounds.contains(crop), "cropRect escaped image bounds at \(iteration)")
+                XCTAssertGreaterThan(crop.width, 0)
+                XCTAssertGreaterThan(crop.height, 0)
+            }
+
+            let visionRect = CGRect(
+                x: rng.nextDouble(in: -0.5...1.5),
+                y: rng.nextDouble(in: -0.5...1.5),
+                width: rng.nextDouble(in: 0...1.5),
+                height: rng.nextDouble(in: 0...1.5)
+            )
+            let mapped = TextGrabGeometry.displayedRect(
+                forNormalisedImageRect: visionRect,
+                displayedImageRect: displayed
+            )
+            XCTAssertTrue(displayed.insetBy(dx: -tolerance, dy: -tolerance).contains(mapped))
+
+            let padded = TextGrabGeometry.paddedDisplayedRect(
+                forNormalisedImageRect: visionRect,
+                displayedImageRect: displayed,
+                padding: rng.nextDouble(in: 0...25)
+            )
+            XCTAssertTrue(displayed.insetBy(dx: -tolerance, dy: -tolerance).contains(padded))
+
+            // Guide layout stays inside visibleFrame whenever the guide fits on screen.
+            let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+            let guideSize = CGSize(width: 260, height: 130)
+            let settingsWindow = CGRect(
+                x: rng.nextDouble(in: -200...1400),
+                y: rng.nextDouble(in: -200...900),
+                width: rng.nextDouble(in: 300...1200),
+                height: rng.nextDouble(in: 250...700)
+            )
+            let guide = ScreenRecordingSettingsGuideLayout.guideFrame(
+                size: guideSize,
+                settingsWindow: settingsWindow,
+                visibleFrame: visible
+            )
+            XCTAssertTrue(visible.insetBy(dx: -tolerance, dy: -tolerance).contains(guide))
+        }
+    }
 }

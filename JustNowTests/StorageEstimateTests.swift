@@ -227,4 +227,57 @@ final class StorageEstimateTests: XCTestCase {
             Int.max
         )
     }
+
+    @MainActor
+    func testProjectedFrameCountMatchesSimulatedSteadyStateRetention() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let intervals: [TimeInterval] = [1.0, 2.0, 5.0]
+
+        for option in [RewindHistoryOption.thirtyMinutes, .twoHours] {
+            for window in [RecentTimelineWindow.fiveMinutes, .fifteenMinutes] {
+                var previousCount = Int.max
+                for interval in intervals {
+                    let policy = RetentionPolicy.rewindHistory(
+                        option,
+                        captureInterval: interval,
+                        fullDetailWindow: window.rawValue
+                    )
+                    let projected = StorageEstimate.projectedFrameCountPerDisplay(
+                        policy: policy,
+                        captureInterval: interval
+                    )
+                    XCTAssertLessThanOrEqual(
+                        projected,
+                        previousCount,
+                        "Projected count must be non-increasing as capture interval slows"
+                    )
+                    previousCount = projected
+
+                    let totalSeconds = option.retainedDuration
+                    let stepCount = Int(floor(totalSeconds / interval))
+                    let frames = (0...stepCount).map { step in
+                        let age = totalSeconds - Double(step) * interval
+                        return StoredFrame(
+                            id: UUID(),
+                            timestamp: now.addingTimeInterval(-age),
+                            hash: UInt64(step + 1),
+                            displayID: displayID,
+                            displayName: nil
+                        )
+                    }
+                    let manager = RetentionManager(policy: policy)
+                    let pruned = manager.framesToPrune(frames: frames, currentTime: now)
+                    let actualKept = frames.count - pruned.count
+                    // Projected upper bound should track simulated steady-state
+                    // retention closely (within tier-boundary rounding).
+                    let tierAllowance = policy.tiers.count * 2
+                    XCTAssertLessThanOrEqual(
+                        abs(projected - actualKept),
+                        tierAllowance,
+                        "Estimate \(projected) drifted from simulated retention \(actualKept) for \(option)/\(window)@\(interval)s"
+                    )
+                }
+            }
+        }
+    }
 }

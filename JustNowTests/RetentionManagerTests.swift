@@ -199,6 +199,69 @@ final class RetentionManagerTests: XCTestCase {
         }
     }
 
+    func testRetentionPropertiesHoldAcrossSeededRandomHistories() {
+        var rng = SeededGenerator(seed: 0x52E7_0001)
+        let displays: [UUID?] = [nil, UUID(), UUID()]
+
+        for option in RewindHistoryOption.allCases {
+            for window in RecentTimelineWindow.allCases {
+                let policy = RetentionPolicy.rewindHistory(option, fullDetailWindow: window.rawValue)
+                let manager = RetentionManager(policy: policy)
+                let firstTierMaxAge = policy.tiers[0].maxAge
+                let deepestMaxAge = policy.tiers.last!.maxAge
+
+                var frames: [StoredFrame] = []
+                for _ in 0..<80 {
+                    let age = rng.nextDouble(in: -30...(deepestMaxAge * 1.25))
+                    let display = displays[Int(rng.next() % UInt64(displays.count))]
+                    frames.append(makeFrame(age: age, displayID: display))
+                }
+                frames.sort { $0.timestamp < $1.timestamp }
+
+                let pruned = manager.framesToPrune(frames: frames, currentTime: now)
+                let kept = frames.filter { !pruned.contains($0.id) }
+
+                // 1. Idempotence: pruning the kept set again prunes nothing.
+                XCTAssertTrue(
+                    manager.framesToPrune(frames: kept, currentTime: now).isEmpty,
+                    "Pruning must be idempotent for \(option)/\(window)"
+                )
+
+                // 2. First full-detail tier (minimumSpacing == 0) never prunes frames inside its age bound.
+                for frame in frames where now.timeIntervalSince(frame.timestamp) <= firstTierMaxAge {
+                    XCTAssertFalse(
+                        pruned.contains(frame.id),
+                        "First full-detail tier must keep frame at age \(now.timeIntervalSince(frame.timestamp))"
+                    )
+                }
+
+                // 3. Nothing older than deepest maxAge survives.
+                for frame in kept {
+                    XCTAssertLessThanOrEqual(
+                        now.timeIntervalSince(frame.timestamp),
+                        deepestMaxAge,
+                        "Expired frame survived pruning"
+                    )
+                }
+
+                // 4. Per-display independence: pruning each display alone matches pruning combined.
+                for display in displays {
+                    let slice = frames.filter { $0.displayID == display }
+                    let slicePruned = manager.framesToPrune(frames: slice, currentTime: now)
+                    let combinedSlicePruned = pruned.intersection(Set(slice.map(\.id)))
+                    XCTAssertEqual(slicePruned, combinedSlicePruned)
+                }
+
+                // 5. Out-of-order input never crashes or leaks expired frames.
+                let shuffled = frames.shuffled(using: &rng)
+                let shuffledPruned = manager.framesToPrune(frames: shuffled, currentTime: now)
+                for frame in shuffled where !shuffledPruned.contains(frame.id) {
+                    XCTAssertLessThanOrEqual(now.timeIntervalSince(frame.timestamp), deepestMaxAge)
+                }
+            }
+        }
+    }
+
     private func makeFrames(agesAscendingOldestFirst ages: [TimeInterval]) -> [StoredFrame] {
         ages.map { makeFrame(age: $0) }
     }
