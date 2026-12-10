@@ -18,7 +18,7 @@ final class CaptureStopControllerTests: XCTestCase {
         )
 
         await controller.performStop(
-            CaptureStopRequest(status: "Paused (Overlay)", sessionEndReason: .overlay)
+            CaptureStopRequest(status: .pausedForOverlay, sessionEndReason: .overlay)
         )
 
         XCTAssertEqual(
@@ -50,7 +50,7 @@ final class CaptureStopControllerTests: XCTestCase {
 
         await controller.performStop(
             CaptureStopRequest(
-                status: "Sleeping...",
+                status: .sleeping,
                 logMessage: "Capture paused for system sleep",
                 sessionEndReason: .sleep
             )
@@ -80,7 +80,7 @@ final class CaptureStopControllerTests: XCTestCase {
             endForegroundActivity: {}
         )
 
-        controller.scheduleStop(CaptureStopRequest(status: "Stopping"))
+        controller.scheduleStop(CaptureStopRequest(status: .stopped))
         await waitUntil { events == ["stop-enter"] }
 
         let laterStart = Task { @MainActor in
@@ -112,9 +112,9 @@ final class CaptureStopControllerTests: XCTestCase {
             endForegroundActivity: {}
         )
 
-        controller.scheduleStop(CaptureStopRequest(status: "First"))
+        controller.scheduleStop(CaptureStopRequest(status: .sleeping))
         await waitUntil { events == ["stop-1-enter"] }
-        controller.scheduleStop(CaptureStopRequest(status: "Second"))
+        controller.scheduleStop(CaptureStopRequest(status: .screenOff))
 
         let laterStart = Task { @MainActor in
             await controller.waitForPendingStop()
@@ -152,8 +152,8 @@ final class CaptureStopControllerTests: XCTestCase {
 private final class CaptureStopControllerRecorder {
     private(set) var events: [String] = []
 
-    func recordStatus(_ status: String) {
-        events.append("status:\(status)")
+    func recordStatus(_ status: CaptureStatus) {
+        events.append("status:\(status.displayText)")
     }
 
     func recordStopCapture(reason: CaptureSessionEndReason) {

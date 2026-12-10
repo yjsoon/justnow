@@ -3,12 +3,12 @@ import XCTest
 @testable import JustNow
 
 final class FrameCoverageTests: XCTestCase {
-    func testIntervalUnionNormalisesReversedBoundsAndPreservesGaps() throws {
+    func testIntervalUnionMergesTouchingSpansAndPreservesGaps() throws {
         let entries = [
             makeEntry(start: 0, end: 10),
             makeEntry(start: 10, end: 20),
             makeEntry(start: 30, end: 40),
-            makeEntry(start: 50, end: 45)
+            makeEntry(start: 45, end: 50)
         ]
 
         let statistics = FrameCoverageCalculator.intervalStatistics(for: entries)

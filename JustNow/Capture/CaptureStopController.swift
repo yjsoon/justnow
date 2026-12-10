@@ -4,12 +4,12 @@ import os.log
 private let captureLogger = Logger(subsystem: "sg.tk.JustNow", category: "Capture")
 
 struct CaptureStopRequest {
-    let status: String
+    let status: CaptureStatus
     let logMessage: String?
     let sessionEndReason: CaptureSessionEndReason
 
     init(
-        status: String,
+        status: CaptureStatus,
         logMessage: String? = nil,
         sessionEndReason: CaptureSessionEndReason = .paused
     ) {
@@ -21,7 +21,7 @@ struct CaptureStopRequest {
 
 @MainActor
 final class CaptureStopController {
-    private let updateStatus: (String) -> Void
+    private let updateStatus: (CaptureStatus) -> Void
     private let stopCapture: (CaptureSessionEndReason) async -> Void
     private let endForegroundActivity: () -> Void
     private let logger: (String) -> Void
@@ -29,7 +29,7 @@ final class CaptureStopController {
     private var stopGeneration = 0
 
     init(
-        updateStatus: @escaping (String) -> Void,
+        updateStatus: @escaping (CaptureStatus) -> Void,
         stopCapture: @escaping (CaptureSessionEndReason) async -> Void,
         endForegroundActivity: @escaping () -> Void,
         logger: ((String) -> Void)? = nil

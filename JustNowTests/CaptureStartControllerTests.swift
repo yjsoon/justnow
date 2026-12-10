@@ -30,7 +30,7 @@ final class CaptureStartControllerTests: XCTestCase {
         // even though current lifecycle permission will be allowed again.
         controller.cancelPendingStart()
         controller.scheduleStart(
-            CaptureStartRequest(status: "Resuming...", attempt: attempt("started")),
+            CaptureStartRequest(status: .resuming, attempt: attempt("started")),
             startCapture: { _ in
                 await setup.value
                 guard !Task.isCancelled else { return .failed }
@@ -68,7 +68,7 @@ final class CaptureStartControllerTests: XCTestCase {
         var startCount = 0
         var stopCount = 0
         var startRequestCount = 0
-        var statuses: [String] = []
+        var statuses: [CaptureStatus] = []
         var eventController: CaptureEventController!
         eventController = CaptureEventController(
             context: {
@@ -127,7 +127,7 @@ final class CaptureStartControllerTests: XCTestCase {
         // Wait for the real start controller to discard the blocked request
         // before dismissal, so it cannot accidentally start after visibility changes.
         await waitUntil {
-            statuses.last == "Paused (Overlay)" && !startController.hasPendingStart
+            statuses.last == .pausedForOverlay && !startController.hasPendingStart
         }
         XCTAssertEqual(startCount, 0)
         XCTAssertFalse(isCapturing)
@@ -144,12 +144,12 @@ final class CaptureStartControllerTests: XCTestCase {
     func testScheduleStartRetriesAfterInitialFailure() async {
         let sleeper = CaptureStartControllerSleepProbe()
         let controller = CaptureStartController(sleep: { await sleeper.sleep(for: $0) })
-        var statuses: [String] = []
+        var statuses: [CaptureStatus] = []
         var startAttempts: [CaptureStartAttempt] = []
 
         controller.scheduleStart(
             CaptureStartRequest(
-                status: "Restarting...",
+                status: .restarting,
                 attempt: attempt("first"),
                 retry: CaptureStartRetryPolicy(delay: .seconds(3), attempt: attempt("second"))
             ),
@@ -162,13 +162,13 @@ final class CaptureStartControllerTests: XCTestCase {
 
         await waitUntil {
             let recordedRetryDurations = await sleeper.recordedDurations()
-            return statuses == ["Restarting..."]
+            return statuses == [.restarting]
                 && startAttempts.map(\.successMessage) == ["first"]
                 && recordedRetryDurations == [.seconds(3)]
                 && controller.hasPendingStart
         }
 
-        XCTAssertEqual(statuses, ["Restarting..."])
+        XCTAssertEqual(statuses, [.restarting])
         XCTAssertEqual(startAttempts.map(\.successMessage), ["first"])
         let recordedRetryDurations = await sleeper.recordedDurations()
         XCTAssertEqual(recordedRetryDurations, [.seconds(3)])
@@ -187,14 +187,14 @@ final class CaptureStartControllerTests: XCTestCase {
     func testScheduleStartAppliesBlockedStatusWhenBlockedAfterDelay() async {
         let sleeper = CaptureStartControllerSleepProbe()
         let controller = CaptureStartController(sleep: { await sleeper.sleep(for: $0) })
-        var statuses: [String] = []
+        var statuses: [CaptureStatus] = []
         var canStart = true
         var startAttempts = 0
 
         controller.scheduleStart(
-            CaptureStartRequest(status: "Resuming...", initialDelay: .seconds(2), attempt: attempt("started")),
+            CaptureStartRequest(status: .resuming, initialDelay: .seconds(2), attempt: attempt("started")),
             canStartCapture: { canStart },
-            blockedStatus: { _ in "Screen Locked" },
+            blockedStatus: { _ in .screenLocked },
             updateStatus: { statuses.append($0) },
             startCapture: { _ in
                 startAttempts += 1
@@ -203,14 +203,14 @@ final class CaptureStartControllerTests: XCTestCase {
         )
 
         await waitUntil {
-            statuses == ["Resuming..."] && controller.hasPendingStart
+            statuses == [.resuming] && controller.hasPendingStart
         }
 
         canStart = false
         await sleeper.resumeAll()
         await waitUntil { !controller.hasPendingStart }
 
-        XCTAssertEqual(statuses, ["Resuming...", "Screen Locked"])
+        XCTAssertEqual(statuses, [.resuming, .screenLocked])
         XCTAssertEqual(startAttempts, 0)
     }
 
@@ -220,7 +220,7 @@ final class CaptureStartControllerTests: XCTestCase {
         var startAttempts = 0
 
         controller.scheduleStart(
-            CaptureStartRequest(status: "Resuming...", initialDelay: .seconds(2), attempt: attempt("started")),
+            CaptureStartRequest(status: .resuming, initialDelay: .seconds(2), attempt: attempt("started")),
             startCapture: { _ in
                 startAttempts += 1
                 return .started
@@ -247,7 +247,7 @@ final class CaptureStartControllerTests: XCTestCase {
 
         controller.scheduleStart(
             CaptureStartRequest(
-                status: "Restarting...",
+                status: .restarting,
                 attempt: attempt("first"),
                 retry: CaptureStartRetryPolicy(delay: .seconds(3), attempt: attempt("second"))
             ),
@@ -275,7 +275,7 @@ final class CaptureStartControllerTests: XCTestCase {
 
         controller.scheduleStart(
             CaptureStartRequest(
-                status: "Restarting...",
+                status: .restarting,
                 attempt: attempt("first"),
                 retry: CaptureStartRetryPolicy(delay: .seconds(3), attempt: attempt("second"))
             ),
@@ -298,7 +298,7 @@ final class CaptureStartControllerTests: XCTestCase {
         let controller = CaptureStartController()
 
         controller.scheduleStart(
-            CaptureStartRequest(status: "Restarting...", attempt: attempt("first")),
+            CaptureStartRequest(status: .restarting, attempt: attempt("first")),
             startCapture: { _ in await attemptGate.waitThenDefer() }
         )
 
@@ -314,7 +314,7 @@ final class CaptureStartControllerTests: XCTestCase {
         let controller = CaptureStartController()
 
         controller.scheduleStart(
-            CaptureStartRequest(status: "Restarting...", attempt: attempt("first")),
+            CaptureStartRequest(status: .restarting, attempt: attempt("first")),
             startCapture: { _ in
                 controller.completeDeferredStart()
                 return .deferred
@@ -354,7 +354,7 @@ final class CaptureStartControllerTests: XCTestCase {
         controller.beginDeferredStart()
 
         controller.scheduleStart(
-            CaptureStartRequest(status: "Resuming...", initialDelay: .seconds(1), attempt: attempt("started")),
+            CaptureStartRequest(status: .resuming, initialDelay: .seconds(1), attempt: attempt("started")),
             startCapture: { _ in
                 startAttempts += 1
                 return .started
@@ -377,7 +377,7 @@ final class CaptureStartControllerTests: XCTestCase {
     }
 
     private func attempt(_ name: String) -> CaptureStartAttempt {
-        CaptureStartAttempt(successMessage: name, failurePrefix: "\(name) failed", failureStatus: "Error")
+        CaptureStartAttempt(successMessage: name, failurePrefix: "\(name) failed", failureStatus: .error)
     }
 
     private func settleScheduledTasks() async {
@@ -412,8 +412,8 @@ private extension CaptureStartController {
     func scheduleStart(
         _ request: CaptureStartRequest,
         canStartCapture: @escaping () -> Bool = { true },
-        blockedStatus: @escaping (Bool) -> String? = { _ in nil },
-        updateStatus: @escaping (String) -> Void = { _ in },
+        blockedStatus: @escaping (Bool) -> CaptureStatus? = { _ in nil },
+        updateStatus: @escaping (CaptureStatus) -> Void = { _ in },
         startCapture: @escaping (CaptureStartAttempt) async -> CaptureStartResult
     ) {
         scheduleStart(

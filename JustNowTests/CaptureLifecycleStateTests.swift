@@ -31,7 +31,7 @@ final class CaptureLifecycleStateTests: XCTestCase {
         XCTAssertTrue(state.toggleUserPause())
         XCTAssertTrue(state.resumeAfterOverlay())
         XCTAssertFalse(state.canStartCapture(isOverlayVisible: false))
-        XCTAssertEqual(state.blockedStatus(isOverlayVisible: false), "Paused (User)")
+        XCTAssertEqual(state.blockedStatus(isOverlayVisible: false), .pausedByUser)
     }
 
     func testBlockedStatusPrefersUserPauseOverOverlayAndSession() {
@@ -44,7 +44,7 @@ final class CaptureLifecycleStateTests: XCTestCase {
 
         XCTAssertEqual(
             state.blockedStatus(isOverlayVisible: true),
-            "Paused (User)"
+            .pausedByUser
         )
     }
 
@@ -84,7 +84,7 @@ final class CaptureLifecycleStateTests: XCTestCase {
         XCTAssertFalse(state.canStartCapture(isOverlayVisible: false))
         XCTAssertEqual(
             state.blockedStatus(isOverlayVisible: false, includeOverlay: false),
-            "Paused (User)"
+            .pausedByUser
         )
     }
 
@@ -123,7 +123,7 @@ final class CaptureLifecycleStateTests: XCTestCase {
         XCTAssertFalse(state.canStartCapture(isOverlayVisible: false))
         XCTAssertEqual(
             state.blockedStatus(isOverlayVisible: false),
-            "Screen Locked"
+            .screenLocked
         )
 
         XCTAssertTrue(state.resumeAfterLock())
@@ -184,7 +184,7 @@ final class CaptureLifecycleStateTests: XCTestCase {
         )
         XCTAssertEqual(
             state.blockedStatus(isOverlayVisible: false),
-            "Paused (Overlay)"
+            .pausedForOverlay
         )
     }
 }

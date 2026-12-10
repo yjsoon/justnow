@@ -1,6 +1,9 @@
 import AppKit
 import Carbon.HIToolbox
 import HotKey
+import os.log
+
+nonisolated private let hotKeyLogger = Logger(subsystem: "sg.tk.JustNow", category: "HotKey")
 
 struct HotKeyConfiguration {
     let overlayKeyCode: Int
@@ -30,7 +33,9 @@ final class HotKeyController {
     init(
         overlayHandler: @escaping () -> Void,
         capturePauseHandler: @escaping () -> Void,
-        logger: @escaping (String) -> Void = { print($0) }
+        logger: @escaping (String) -> Void = { message in
+            hotKeyLogger.info("\(message, privacy: .public)")
+        }
     ) {
         self.overlayHandler = overlayHandler
         self.capturePauseHandler = capturePauseHandler

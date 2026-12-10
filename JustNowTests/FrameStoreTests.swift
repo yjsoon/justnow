@@ -552,8 +552,8 @@ final class FrameStoreTests: XCTestCase {
                     id: UUID(),
                     timestamp: legacyTimestamp,
                     hash: 7,
-                    filename: "legacy.jpg",
-                    thumbnailFilename: "legacy_thumb.jpg",
+                    filename: try XCTUnwrap(SafePayloadFilename(rawValue: "legacy.jpg")),
+                    thumbnailFilename: try XCTUnwrap(SafePayloadFilename(rawValue: "legacy_thumb.jpg")),
                     fileSize: Int64(legacyJPEG.count),
                     displayID: nil,
                     displayName: nil
@@ -588,8 +588,8 @@ final class FrameStoreTests: XCTestCase {
                 id: id,
                 timestamp: timestamp.addingTimeInterval(Double(offset)),
                 hash: hash,
-                filename: "\(id.uuidString).jpg",
-                thumbnailFilename: "\(id.uuidString)_thumb.jpg",
+                filename: .fullImage(for: id),
+                thumbnailFilename: .thumbnail(for: id),
                 fileSize: Int64(legacyJPEG.count),
                 displayID: nil,
                 displayName: nil
@@ -821,17 +821,7 @@ final class FrameStoreTests: XCTestCase {
     }
 
     func testUnsafeLegacyFilenameRecoversManifestWithoutEscapingFramesDirectory() async throws {
-        let frame = FrameMetadata(
-            id: UUID(),
-            timestamp: Date(),
-            hash: 1,
-            filename: "../outside.jpg",
-            thumbnailFilename: "safe_thumb.jpg",
-            fileSize: 1,
-            displayID: nil,
-            displayName: nil
-        )
-        try writeLegacyManifest(frames: [frame], dateEncodingStrategy: .secondsSince1970)
+        try writeRawLegacyManifest(filename: "../outside.jpg", thumbnailFilename: "safe_thumb.jpg")
 
         let store = try FrameStore(directory: directory)
 
@@ -841,17 +831,7 @@ final class FrameStoreTests: XCTestCase {
     }
 
     func testReservedLegacyFilenameIsRejected() async throws {
-        let frame = FrameMetadata(
-            id: UUID(),
-            timestamp: Date(),
-            hash: 1,
-            filename: "Frames.SQLite",
-            thumbnailFilename: "safe_thumb.jpg",
-            fileSize: 1,
-            displayID: nil,
-            displayName: nil
-        )
-        try writeLegacyManifest(frames: [frame], dateEncodingStrategy: .secondsSince1970)
+        try writeRawLegacyManifest(filename: "Frames.SQLite", thumbnailFilename: "safe_thumb.jpg")
 
         let store = try FrameStore(directory: directory)
 
@@ -868,8 +848,8 @@ final class FrameStoreTests: XCTestCase {
                 id: firstID,
                 timestamp: Date(timeIntervalSince1970: 1),
                 hash: 1,
-                filename: "first.jpg",
-                thumbnailFilename: "shared.jpg",
+                filename: try XCTUnwrap(SafePayloadFilename(rawValue: "first.jpg")),
+                thumbnailFilename: try XCTUnwrap(SafePayloadFilename(rawValue: "shared.jpg")),
                 fileSize: 1,
                 displayID: nil,
                 displayName: nil
@@ -878,8 +858,8 @@ final class FrameStoreTests: XCTestCase {
                 id: secondID,
                 timestamp: Date(timeIntervalSince1970: 2),
                 hash: 2,
-                filename: "shared.jpg",
-                thumbnailFilename: "second_thumb.jpg",
+                filename: try XCTUnwrap(SafePayloadFilename(rawValue: "shared.jpg")),
+                thumbnailFilename: try XCTUnwrap(SafePayloadFilename(rawValue: "second_thumb.jpg")),
                 fileSize: 1,
                 displayID: nil,
                 displayName: nil
@@ -1586,7 +1566,7 @@ final class FrameStoreTests: XCTestCase {
 
             XCTAssertEqual(try sqliteInt(databaseURL: databaseURL, sql: "PRAGMA user_version;"), 2)
             XCTAssertEqual(metadata.map(\.id), [frameID])
-            XCTAssertEqual(metadata.first?.filename, filename)
+            XCTAssertEqual(metadata.first?.filename.rawValue, filename)
             XCTAssertEqual(timeline.map(\.span.id), [frameID])
             XCTAssertEqual(timeline.map(\.span.frameID), [frameID])
             XCTAssertEqual(timeline.first?.span.startedAt.timeIntervalSince1970, 1234.5)
@@ -1720,12 +1700,33 @@ final class FrameStoreTests: XCTestCase {
             id: id,
             timestamp: Date(timeIntervalSince1970: 2_000.125),
             hash: hash,
-            filename: "\(id.uuidString).jpg",
-            thumbnailFilename: "\(id.uuidString)_thumb.jpg",
+            filename: .fullImage(for: id),
+            thumbnailFilename: .thumbnail(for: id),
             fileSize: Int64(jpeg.count),
             displayID: UUID(),
             displayName: "Legacy Display"
         )
+    }
+
+    private func writeRawLegacyManifest(
+        filename: String,
+        thumbnailFilename: String
+    ) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let payload: [String: Any] = [
+            "version": 2,
+            "frames": [[
+                "id": UUID().uuidString,
+                "timestamp": 1_000,
+                "hash": 1,
+                "filename": filename,
+                "thumbnailFilename": thumbnailFilename,
+                "fileSize": 1
+            ]],
+            "lastModified": 3_000
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        try data.write(to: directory.appendingPathComponent("manifest.json"))
     }
 
     private func writeLegacyManifest(
@@ -1750,6 +1751,10 @@ final class FrameStoreTests: XCTestCase {
 
     private func recoveryContains(filename: String) -> Bool {
         recoveryFileURL(filename: filename) != nil
+    }
+
+    private func recoveryContains(filename: SafePayloadFilename) -> Bool {
+        recoveryContains(filename: filename.rawValue)
     }
 
     private func recoveryFileURL(filename: String) -> URL? {

@@ -143,7 +143,7 @@ struct TimeLabels: View {
 
     var body: some View {
         HStack {
-            if let oldest = entries.map({ timelineSpanBounds(for: $0).start }).min() {
+            if let oldest = entries.map(\.span.startedAt).min() {
                 Text(formatRelativeTime(oldest, now: referenceDate))
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.6))
@@ -428,7 +428,7 @@ func timelineLandmarkMarkers(
     now: Date = Date()
 ) -> [TimelineMarker] {
     guard entries.count > 1,
-          let oldest = entries.map({ timelineSpanBounds(for: $0).start }).min() else { return [] }
+          let oldest = entries.map(\.span.startedAt).min() else { return [] }
     let reference = clampedTimelineReferenceDate(requested: now, entries: entries)
 
     let oldestAge = reference.timeIntervalSince(oldest)

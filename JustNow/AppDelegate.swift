@@ -134,7 +134,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     /// Set while capture is retrying after a ScreenCaptureKit permission
     /// denial (a mid-run revoke or a false denial), not for display loss.
     private var isRecoveringFromPermissionDenial = false
-    private var lastCaptureStatusText = "Starting..."
+    private var lastCaptureStatus: CaptureStatus = .starting
     private let capturePolicyController = CapturePolicyController()
     private let captureStartController = CaptureStartController()
     private lazy var captureStopController = CaptureStopController(
@@ -321,15 +321,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         let persistentDomain = Bundle.main.bundleIdentifier.flatMap {
             defaults.persistentDomain(forName: $0)
         }
-        let storageDirectoryExists = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first.map {
-            FileManager.default.fileExists(
-                atPath: $0.appendingPathComponent("JustNow", isDirectory: true)
-                    .path(percentEncoded: false)
-            )
-        } ?? false
+        let storageDirectoryExists = FileManager.default.fileExists(
+            atPath: PrivateStorageProtection.defaultStorageDirectory.path(percentEncoded: false)
+        )
 
         AppSettingsMigration.migrateIfNeeded(
             defaults: defaults,
@@ -533,7 +527,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             // with noDisplay and raise a spurious error alert; wait for unlock.
             guard !CaptureSystemState.isScreenLocked() else {
                 DiagnosticsLog.shared.log("Capture", "Launch capture deferred: screen is locked; resuming on unlock")
-                updateCaptureStatus("Screen Locked")
+                updateCaptureStatus(.screenLocked)
                 return
             }
             await startCaptureForGrantedLaunchPermission()
@@ -543,22 +537,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             guard await Self.nativeScreenRecordingPromptAppeared() else {
                 guard !Task.isCancelled else { return }
                 DiagnosticsLog.shared.log("Permission", "Native Screen Recording prompt did not appear")
-                presentPermissionAlert(status: "Awaiting Permission")
+                presentPermissionAlert(status: .awaitingPermission)
                 return
             }
             guard !Task.isCancelled else { return }
             // Leave macOS's prompt alone; returning to JustNow without a grant
             // resolves to JustNow's alert, and the menu offers Relaunch JustNow.
             screenRecordingPermission.noteShowedNativePrompt()
-            updateCaptureStatus("Awaiting Permission")
+            updateCaptureStatus(.awaitingPermission)
             updatePermissionHelpMenuItem()
         case .requestedThisLaunch:
             // Intro alert first — clicking "Open System Settings" shows the
             // guide, so users who dismiss the alert aren't surprised by a floating
             // panel appearing next to System Settings out of nowhere.
-            presentPermissionAlert(status: "Awaiting Permission")
+            presentPermissionAlert(status: .awaitingPermission)
         case .deniedPreviously:
-            presentPermissionAlert(status: "No Permission")
+            presentPermissionAlert(status: .noPermission)
         }
     }
 
@@ -599,7 +593,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             let isStillDenied = await isScreenRecordingStillDeniedAfterSettle()
             guard !Task.isCancelled else { return }
             if isStillDenied {
-                presentPermissionAlert(status: "No Permission")
+                presentPermissionAlert(status: .noPermission)
             } else if allowPermissionRetry {
                 DiagnosticsLog.shared.log(
                     "Capture",
@@ -616,7 +610,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 "Capture",
                 "Launch capture found no usable display; deferred recovery remains scheduled"
             )
-            updateCaptureStatus("Recovering…")
+            updateCaptureStatus(.recovering)
         } catch is CaptureRequestBrokerError {
             // The shared ScreenCaptureKit circuit is cooling down after a
             // false permission denial; the coordinator retries when it ends.
@@ -633,7 +627,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 "Capture",
                 "Launch capture start failed: \(DiagnosticsLogFormat.describe(error)); \(CaptureSystemState.summary())"
             )
-            updateCaptureStatus("Error")
+            updateCaptureStatus(.error)
             showErrorAlert(error)
         }
     }
@@ -819,7 +813,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     private func startCaptureIfAllowed(
         successMessage: String,
         failurePrefix: String,
-        failureStatus: String
+        failureStatus: CaptureStatus
     ) async -> CaptureStartResult {
         guard !Task.isCancelled else { return .failed }
         if abortIfCaptureStartBlocked(failurePrefix: failurePrefix) {
@@ -863,7 +857,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             return .failed
         } catch CaptureError.permissionDenied {
             if await isScreenRecordingStillDeniedAfterSettle() {
-                presentPermissionAlert(status: "No Permission")
+                presentPermissionAlert(status: .noPermission)
             } else {
                 DiagnosticsLog.shared.log(
                     "Capture",
@@ -876,7 +870,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 "Capture",
                 "\(failurePrefix): no usable display; deferred recovery remains scheduled"
             )
-            updateCaptureStatus("Recovering…")
+            updateCaptureStatus(.recovering)
             return .deferred
         } catch is CaptureRequestBrokerError {
             // Deferred, not failed: the coordinator reconciles again once the
@@ -912,7 +906,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 "Capture",
                 "\(failurePrefix): screen is locked; waiting for unlock"
             )
-            updateCaptureStatus("Screen Locked")
+            updateCaptureStatus(.screenLocked)
             captureEventController.retryResumeUntilUnlocked()
             return true
         }
@@ -927,7 +921,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
 
     private func handleSuccessfulCaptureStart(successMessage: String? = nil) {
         isRecoveringFromPermissionDenial = false
-        updateCaptureStatus("Active")
+        updateCaptureStatus(.active)
         startUpdaterIfNeeded()
         capturePolicyController.resetAppliedPolicy()
         updateCapturePolicy()
@@ -1018,7 +1012,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             updatePermissionHelpMenuItem()
             if captureEventController.blockedStatus() == nil {
                 captureStartController.beginDeferredStart()
-                updateCaptureStatus("Capture Help Needed")
+                updateCaptureStatus(.captureHelpNeeded)
                 schedulePersistentCaptureRecoveryAlert()
             }
         }
@@ -1248,19 +1242,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         idleTransitionTimer?.tolerance = min(remaining * 0.2, 5.0)
     }
 
-    private func permissionRecoveryStatus() -> String {
+    private func permissionRecoveryStatus() -> CaptureStatus {
         isRecoveringFromPermissionDenial = true
         updatePermissionHelpMenuItem()
-        return captureRecoveryNeedsAttention ? "Capture Help Needed" : "Recovering…"
+        return captureRecoveryNeedsAttention ? .captureHelpNeeded : .recovering
     }
 
     private func updateFrameCountMenuItem() {
         statusItemController?.setFrameCount(frameBuffer?.frameCount ?? 0)
     }
 
-    private func updateCaptureStatus(_ status: String) {
-        lastCaptureStatusText = status
-        if ["Recovering…", "Capture Help Needed", "Error"].contains(status) {
+    private func updateCaptureStatus(_ status: CaptureStatus) {
+        lastCaptureStatus = status
+        if status.shouldStartUpdaterIfNeeded {
             // Capture is not starting soon; don't leave updates disabled.
             startUpdaterIfNeeded()
         }
@@ -1271,9 +1265,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     private func refreshStatusItemCaptureState() {
         statusItemController?.setCaptureState(
             StatusItemCaptureState.resolve(
-                statusText: lastCaptureStatusText,
+                status: lastCaptureStatus,
                 isUserPaused: captureEventController.isUserPaused,
-                blockedStatus: captureEventController.blockedStatus()
+                blockReason: captureEventController.blockReason()
             )
         )
     }
@@ -1329,7 +1323,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             return
         case .showRestartAlert:
             ScreenRecordingSettingsGuide.shared.close(.restartAlert)
-            updateCaptureStatus("Restart Required")
+            updateCaptureStatus(.restartRequired)
             showPermissionRestartAlert()
         case .showPermissionAlert:
             // This branch is one-shot per launch: by the time it fires the user has
@@ -1337,7 +1331,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             // force the alert even if it already ran from the launch path, so the
             // user is never stuck without visible guidance.
             ScreenRecordingSettingsGuide.shared.close(.permissionAlert)
-            updateCaptureStatus("No Permission")
+            updateCaptureStatus(.noPermission)
             showPermissionAlert(force: true)
         }
     }
@@ -1392,7 +1386,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         }
     }
 
-    private func presentPermissionAlert(status: String) {
+    private func presentPermissionAlert(status: CaptureStatus) {
         updateCaptureStatus(status)
         showPermissionAlert()
     }

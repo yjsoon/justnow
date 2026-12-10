@@ -245,8 +245,8 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             var result = sqlite3_step(statement)
             while result == SQLITE_ROW {
                 if let metadata = try decodeUsableMetadata(from: statement) {
-                    guard filenames.insert(FrameStoreFilename.collisionKey(metadata.filename)).inserted,
-                          filenames.insert(FrameStoreFilename.collisionKey(metadata.thumbnailFilename)).inserted else {
+                    guard filenames.insert(metadata.filename.collisionKey).inserted,
+                          filenames.insert(metadata.thumbnailFilename.collisionKey).inserted else {
                         throw FrameDatabaseError.corrupt(
                             "Duplicate or cross-colliding frame filename in frame database"
                         )
@@ -984,7 +984,6 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             """
         ) { statement in
             for entry in logicalOverlay {
-                let bounds = timelineSpanBounds(for: entry)
                 guard bindOptionalText(entry.span.displayID?.uuidString, to: statement, index: 1),
                       bindOptionalText(
                           entry.span.displayName ?? entry.frame.displayName,
@@ -994,12 +993,12 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
                       sqlite3_bind_double(
                           statement,
                           3,
-                          bounds.start.timeIntervalSince1970
+                          entry.span.startedAt.timeIntervalSince1970
                       ) == SQLITE_OK,
                       sqlite3_bind_double(
                           statement,
                           4,
-                          bounds.end.timeIntervalSince1970
+                          entry.span.observedThroughAt.timeIntervalSince1970
                       ) == SQLITE_OK,
                       sqlite3_step(statement) == SQLITE_DONE else {
                     throw sqliteError(message: "Failed to insert bounded coverage overlay")
@@ -1571,11 +1570,11 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
                 throw sqliteError(message: "Failed to bind frame hash")
             }
             index += 1
-            guard bindText(metadata.filename, to: statement, index: index) else {
+            guard bindText(metadata.filename.rawValue, to: statement, index: index) else {
                 throw sqliteError(message: "Failed to bind frame filename")
             }
             index += 1
-            guard bindText(metadata.thumbnailFilename, to: statement, index: index) else {
+            guard bindText(metadata.thumbnailFilename.rawValue, to: statement, index: index) else {
                 throw sqliteError(message: "Failed to bind frame thumbnail filename")
             }
             index += 1
@@ -2143,10 +2142,8 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
               let rawThumbnailFilename = sqlite3_column_text(statement, offset + 4) else {
             throw FrameDatabaseError.corrupt("Missing frame filename in frame database")
         }
-        let filename = String(cString: rawFilename)
-        let thumbnailFilename = String(cString: rawThumbnailFilename)
-        guard FrameStoreFilename.isSafe(filename),
-              FrameStoreFilename.isSafe(thumbnailFilename) else {
+        guard let filename = SafePayloadFilename(rawValue: String(cString: rawFilename)),
+              let thumbnailFilename = SafePayloadFilename(rawValue: String(cString: rawThumbnailFilename)) else {
             throw FrameDatabaseError.unusableFilename
         }
 

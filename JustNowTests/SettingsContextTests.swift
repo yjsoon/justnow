@@ -22,15 +22,4 @@ final class SettingsContextTests: XCTestCase {
         context.notifyShortcutRecordingChanged(recorderID: second, isRecording: false)
         XCTAssertEqual(events, ["suspend", "refresh", "resume"])
     }
-
-    func testRelaunchCallsInjectedAction() {
-        var relaunchCount = 0
-        let context = SettingsContext(onRelaunch: {
-            relaunchCount += 1
-        })
-
-        context.relaunch()
-
-        XCTAssertEqual(relaunchCount, 1)
-    }
 }

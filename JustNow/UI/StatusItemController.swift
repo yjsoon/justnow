@@ -201,7 +201,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         updateStatusItemButtonAppearance(state: .recording)
         setPaused(false)
         setFrameCount(0)
-        setCaptureStatus("Starting...")
+        setCaptureStatus(.starting)
         setPermissionHelpVisible(false)
         setRelaunchVisible(false)
     }
@@ -218,8 +218,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         statusItem.isVisible = isVisible
     }
 
-    func setCaptureStatus(_ status: String) {
-        captureStatusItem.title = "Capture: \(status)"
+    func setCaptureStatus(_ status: CaptureStatus) {
+        captureStatusItem.title = "Capture: \(status.displayText)"
     }
 
     /// Drives the menu bar glyph: recording, paused manually, or parked for a

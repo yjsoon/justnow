@@ -107,9 +107,30 @@ struct SearchBarView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .darkBarBackground(in: Capsule())
-        .onAppear { focus.wrappedValue = .search }
-        .onChange(of: viewModel.searchFocusRequest) { _, _ in
+        .task(id: viewModel.searchFocusRequest) {
             focus.wrappedValue = .search
+            // On macOS 26+, a newly inserted animated TextField can attach its
+            // backing NSTextField after the initial layout pass, dropping an
+            // earlier .search assignment back to nil. Reclaim .search across
+            // that insertion window. Stop if focus moves elsewhere, and stop
+            // once search closes so onDisappear's nil is not stolen back.
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(35))
+                guard !Task.isCancelled, viewModel.isSearching else { return }
+                switch focus.wrappedValue {
+                case .search:
+                    break
+                case nil:
+                    focus.wrappedValue = .search
+                case .timeline:
+                    return
+                }
+            }
+        }
+        .onDisappear {
+            if focus.wrappedValue == .search {
+                focus.wrappedValue = nil
+            }
         }
         .task {
             while !Task.isCancelled {

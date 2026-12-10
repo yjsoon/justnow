@@ -112,9 +112,7 @@ actor TextCache {
     /// `directory` is injectable so tests can run against a temporary
     /// location instead of the live Application Support store.
     init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil) {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
-        let appDir = directory ?? appSupport.appendingPathComponent("JustNow", isDirectory: true)
+        let appDir = directory ?? PrivateStorageProtection.defaultStorageDirectory
         self.databaseURL = appDir.appendingPathComponent("text_cache.sqlite")
         self.legacyCacheURL = appDir.appendingPathComponent("text_cache.json")
         self.clearHook = clearHook
@@ -340,7 +338,7 @@ actor TextCache {
     /// Throws when the store is unavailable or a query fails; a genuine empty
     /// match is a successful empty result, never an error.
     func searchFrameIDs(matching query: String, limit: Int, since: Date? = nil) async throws -> [UUID] {
-        guard limit > 0 else {
+        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
         }
         try Task.checkCancellation()

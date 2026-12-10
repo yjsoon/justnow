@@ -249,7 +249,6 @@ actor CompressedFrameRing {
 
     func statistics() -> Statistics {
         let entries = payloads.values.map(\.entry)
-        let bounds = entries.map(timelineSpanBounds(for:))
         return Statistics(
             totalBytes: totalBytes,
             byteCap: effectiveByteCap,
@@ -257,8 +256,8 @@ actor CompressedFrameRing {
             payloadCount: payloads.count,
             spanCount: entries.count,
             observationCount: entries.reduce(0) { $0 + $1.span.observationCount },
-            coverageStart: bounds.map(\.start).min(),
-            coverageEnd: bounds.map(\.end).max()
+            coverageStart: entries.map(\.span.startedAt).min(),
+            coverageEnd: entries.map(\.span.observedThroughAt).max()
         )
     }
 

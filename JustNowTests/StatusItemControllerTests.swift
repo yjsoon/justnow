@@ -38,7 +38,7 @@ final class StatusItemControllerTests: XCTestCase {
         let controller = makeController()
 
         controller.setFrameCount(42)
-        controller.setCaptureStatus("Active")
+        controller.setCaptureStatus(.active)
         controller.setPermissionHelpVisible(true)
         XCTAssertTrue(try XCTUnwrap(controller.item(for: .relaunchForPermission)).isHidden)
         controller.setRelaunchVisible(true)

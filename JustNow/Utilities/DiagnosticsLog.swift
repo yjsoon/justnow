@@ -14,7 +14,7 @@ protocol DiagnosticsLogSink: AnyObject {
 extension DiagnosticsLog: DiagnosticsLogSink {}
 
 /// Pure formatting and rotation decisions for the diagnostics log.
-enum DiagnosticsLogFormat {
+nonisolated enum DiagnosticsLogFormat {
     /// Keeps the log plus its one rotated predecessor around 1 MB combined —
     /// months of lifecycle events, and small enough to attach to a bug report.
     static let maximumFileSize = 512 * 1024
@@ -41,6 +41,29 @@ enum DiagnosticsLogFormat {
                 return "FrameDatabaseError.unsupportedSchema(version=\(version))"
             default:
                 return "FrameDatabaseError.validationFailure"
+            }
+        }
+        if let textCacheError = error as? TextCacheError {
+            switch textCacheError {
+            case .sqlite(_, let code):
+                let primaryCode = code.map { String($0 & 0xff) } ?? "unknown"
+                return "TextCacheError.sqlite(primaryCode=\(primaryCode))"
+            }
+        }
+        if let frameStoreError = error as? FrameStoreError {
+            switch frameStoreError {
+            case .directoryCreationFailed: return "FrameStoreError.directoryCreationFailed"
+            case .imageEncodingFailed: return "FrameStoreError.imageEncodingFailed"
+            case .imageDecodingFailed: return "FrameStoreError.imageDecodingFailed"
+            case .fileNotFound: return "FrameStoreError.fileNotFound"
+            case .database: return "FrameStoreError.database"
+            case .frameAlreadyExists: return "FrameStoreError.frameAlreadyExists"
+            case .recovery: return "FrameStoreError.recovery"
+            case .storeInUse: return "FrameStoreError.storeInUse"
+            case .noActiveCaptureSession: return "FrameStoreError.noActiveCaptureSession"
+            case .staleCaptureObservation: return "FrameStoreError.staleCaptureObservation"
+            case .promotionConflict: return "FrameStoreError.promotionConflict"
+            case .clearIncomplete(let paths): return "FrameStoreError.clearIncomplete(count=\(paths.count))"
             }
         }
         let nsError = error as NSError

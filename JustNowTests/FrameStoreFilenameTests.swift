@@ -1,21 +1,37 @@
+import Foundation
 import XCTest
 @testable import JustNow
 
 final class FrameStoreFilenameTests: XCTestCase {
     func testGeneratedPayloadNamesAreSafe() {
         let id = UUID()
-        XCTAssertTrue(FrameStoreFilename.isSafe("\(id.uuidString).jpg"))
-        XCTAssertTrue(FrameStoreFilename.isSafe("\(id.uuidString)_thumb.jpg"))
+        XCTAssertEqual(SafePayloadFilename.fullImage(for: id).rawValue, "\(id.uuidString).jpg")
+        XCTAssertEqual(SafePayloadFilename.thumbnail(for: id).rawValue, "\(id.uuidString)_thumb.jpg")
+        XCTAssertNotNil(SafePayloadFilename(rawValue: "\(id.uuidString).jpg"))
+        XCTAssertNotNil(SafePayloadFilename(rawValue: "\(id.uuidString)_thumb.jpg"))
     }
 
-    func testTraversalAndReservedNamesAreRejected() {
-        XCTAssertFalse(FrameStoreFilename.isSafe(".."))
-        XCTAssertFalse(FrameStoreFilename.isSafe("."))
-        XCTAssertFalse(FrameStoreFilename.isSafe(""))
-        XCTAssertFalse(FrameStoreFilename.isSafe("../secret.jpg"))
-        XCTAssertFalse(FrameStoreFilename.isSafe("frames/../secret.jpg"))
-        XCTAssertFalse(FrameStoreFilename.isSafe("frames.sqlite"))
-        XCTAssertFalse(FrameStoreFilename.isSafe(".store-id"))
-        XCTAssertFalse(FrameStoreFilename.isSafe("manifest.json"))
+    func testTraversalAndReservedNamesAreRejectedByInitAndDecoding() throws {
+        let rejected = [
+            "..",
+            ".",
+            "",
+            "../secret.jpg",
+            "frames/../secret.jpg",
+            "frames.sqlite",
+            "Frames.SQLite",
+            ".store-id",
+            ".store.lock",
+            "manifest.json",
+            "manifest.json.migrated",
+            "recovery",
+            "null\0byte.jpg",
+        ]
+        for raw in rejected {
+            XCTAssertFalse(FrameStoreFilename.isSafe(raw), "Expected isSafe=false for \(raw.debugDescription)")
+            XCTAssertNil(SafePayloadFilename(rawValue: raw), "Expected init?=nil for \(raw.debugDescription)")
+            let json = try JSONEncoder().encode(raw)
+            XCTAssertThrowsError(try JSONDecoder().decode(SafePayloadFilename.self, from: json))
+        }
     }
 }

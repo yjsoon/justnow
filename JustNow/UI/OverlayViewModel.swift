@@ -98,8 +98,8 @@ nonisolated func resolveTimelineSelection(
     guard !entries.isEmpty else { return nil }
 
     if let containingIndex = entries.indices.reversed().first(where: { index in
-        let bounds = timelineSpanBounds(for: entries[index])
-        return bounds.start <= target && target <= bounds.end
+        let span = entries[index].span
+        return span.startedAt <= target && target <= span.observedThroughAt
     }) {
         return TimelineSelection(
             spanID: entries[containingIndex].span.id,
@@ -116,8 +116,8 @@ nonisolated func resolveTimelineSelection(
     var best: Endpoint?
     var bestDistance = TimeInterval.greatestFiniteMagnitude
     for index in entries.indices {
-        let bounds = timelineSpanBounds(for: entries[index])
-        for date in [bounds.start, bounds.end] {
+        let span = entries[index].span
+        for date in [span.startedAt, span.observedThroughAt] {
             let distance = abs(date.timeIntervalSince(target))
             if distance < bestDistance {
                 best = Endpoint(date: date, entryIndex: index)
@@ -143,12 +143,12 @@ nonisolated func clampedTimelineReferenceDate(
     entries: [TimelineEntry]
 ) -> Date {
     entries.reduce(requested) { partial, entry in
-        max(partial, timelineSpanBounds(for: entry).end)
+        max(partial, entry.span.observedThroughAt)
     }
 }
 
 nonisolated func latestTimelineSelection(in entries: [TimelineEntry]) -> TimelineSelection? {
-    guard let latestObservation = entries.map({ timelineSpanBounds(for: $0).end }).max() else {
+    guard let latestObservation = entries.map(\.span.observedThroughAt).max() else {
         return nil
     }
     return resolveTimelineSelection(entries: entries, target: latestObservation)
@@ -163,8 +163,7 @@ nonisolated func adjacentTimelineSelection(
     var best: TimelineSelection?
 
     for (index, entry) in entries.enumerated() where entry.span.id != excludingSpanID {
-        let bounds = timelineSpanBounds(for: entry)
-        let endpoints = [bounds.start, bounds.end]
+        let endpoints = [entry.span.startedAt, entry.span.observedThroughAt]
         let candidateTimestamp: Date?
         if rewinding {
             candidateTimestamp = endpoints.filter { $0 < timestamp }.max()
@@ -204,10 +203,10 @@ nonisolated func preservingTimelineSelection(
 ) -> TimelineSelection? {
     if let preferredSpanID,
        let index = entries.firstIndex(where: { $0.span.id == preferredSpanID }) {
-        let bounds = timelineSpanBounds(for: entries[index])
+        let span = entries[index].span
         return TimelineSelection(
             spanID: preferredSpanID,
-            timestamp: min(max(target, bounds.start), bounds.end),
+            timestamp: min(max(target, span.startedAt), span.observedThroughAt),
             entryIndex: index
         )
     }
@@ -381,8 +380,7 @@ class OverlayViewModel {
         }
         set {
             guard let entry = displayedEntries[safe: newValue] else { return }
-            let bounds = timelineSpanBounds(for: entry)
-            let timestamp = min(max(selectedTimestamp, bounds.start), bounds.end)
+            let timestamp = min(max(selectedTimestamp, entry.span.startedAt), entry.span.observedThroughAt)
             select(spanID: entry.span.id, timestamp: timestamp)
         }
     }
@@ -610,14 +608,14 @@ class OverlayViewModel {
         guard ensureDisplayedSelection() else { return }
         let previousIndex = selectedIndex - 1
         guard let entry = displayedEntries[safe: previousIndex] else { return }
-        select(spanID: entry.span.id, timestamp: timelineSpanBounds(for: entry).end)
+        select(spanID: entry.span.id, timestamp: entry.span.observedThroughAt)
     }
 
     func moveRight() {
         guard ensureDisplayedSelection() else { return }
         let nextIndex = selectedIndex + 1
         guard let entry = displayedEntries[safe: nextIndex] else { return }
-        select(spanID: entry.span.id, timestamp: timelineSpanBounds(for: entry).start)
+        select(spanID: entry.span.id, timestamp: entry.span.startedAt)
     }
 
     func jumpLeft() {
@@ -632,11 +630,10 @@ class OverlayViewModel {
 
     func goToStart() {
         guard let oldestIndex = displayedEntries.indices.min(by: {
-            timelineSpanBounds(for: displayedEntries[$0]).start
-                < timelineSpanBounds(for: displayedEntries[$1]).start
+            displayedEntries[$0].span.startedAt < displayedEntries[$1].span.startedAt
         }) else { return }
         let oldest = displayedEntries[oldestIndex]
-        select(spanID: oldest.span.id, timestamp: timelineSpanBounds(for: oldest).start)
+        select(spanID: oldest.span.id, timestamp: oldest.span.startedAt)
     }
 
     func goToEnd() {
@@ -1069,7 +1066,7 @@ class OverlayViewModel {
             var timeDropped = 0
             var displayDropped = 0
             let results = leasedMatches.filter { entry in
-                if let searchCutoff, timelineSpanBounds(for: entry).end < searchCutoff {
+                if let searchCutoff, entry.span.observedThroughAt < searchCutoff {
                     timeDropped += 1
                     return false
                 }
@@ -1135,9 +1132,8 @@ class OverlayViewModel {
             setSelectedTimestamp(timestamp)
             return
         }
-        let bounds = timelineSpanBounds(for: entry)
         selectedSpanID = spanID
-        selectedTimestamp = min(max(timestamp, bounds.start), bounds.end)
+        selectedTimestamp = min(max(timestamp, entry.span.startedAt), entry.span.observedThroughAt)
     }
 
     private func selectLatest(in entries: [TimelineEntry]) {

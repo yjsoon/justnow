@@ -3,7 +3,7 @@ import Foundation
 struct CaptureStartAttempt {
     let successMessage: String
     let failurePrefix: String
-    let failureStatus: String
+    let failureStatus: CaptureStatus
 }
 
 struct CaptureStartRetryPolicy {
@@ -24,14 +24,14 @@ struct CaptureStartGeneration: Equatable {
 }
 
 struct CaptureStartRequest {
-    let status: String
+    let status: CaptureStatus
     let includeOverlayInBlockedStatus: Bool
     let initialDelay: Duration?
     let attempt: CaptureStartAttempt
     let retry: CaptureStartRetryPolicy?
 
     init(
-        status: String,
+        status: CaptureStatus,
         includeOverlayInBlockedStatus: Bool = true,
         initialDelay: Duration? = nil,
         attempt: CaptureStartAttempt,
@@ -112,8 +112,8 @@ final class CaptureStartController {
     func scheduleStart(
         request: CaptureStartRequest,
         canStartCapture: @escaping () -> Bool,
-        blockedStatus: @escaping (Bool) -> String?,
-        updateStatus: @escaping (String) -> Void,
+        blockedStatus: @escaping (Bool) -> CaptureStatus?,
+        updateStatus: @escaping (CaptureStatus) -> Void,
         startCapture: @escaping (CaptureStartAttempt) async -> CaptureStartResult
     ) {
         cancelPendingStart()

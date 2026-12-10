@@ -61,6 +61,22 @@ final class DiagnosticsLogTests: XCTestCase {
             DiagnosticsLogFormat.describe(FrameDatabaseError.corrupt(privateDetail)),
             "FrameDatabaseError.validationFailure"
         )
+        XCTAssertEqual(
+            DiagnosticsLogFormat.describe(TextCacheError.sqlite(privateDetail, code: 5 | (1 << 8))),
+            "TextCacheError.sqlite(primaryCode=5)"
+        )
+        XCTAssertEqual(
+            DiagnosticsLogFormat.describe(FrameStoreError.database(privateDetail)),
+            "FrameStoreError.database"
+        )
+        XCTAssertEqual(
+            DiagnosticsLogFormat.describe(FrameStoreError.fileNotFound(UUID())),
+            "FrameStoreError.fileNotFound"
+        )
+        XCTAssertEqual(
+            DiagnosticsLogFormat.describe(FrameStoreError.clearIncomplete(["/private/a.jpg", "/private/b.jpg"])),
+            "FrameStoreError.clearIncomplete(count=2)"
+        )
     }
 
     func testLogWritesLine() throws {

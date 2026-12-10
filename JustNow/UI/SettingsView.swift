@@ -609,11 +609,7 @@ struct SettingsView: View {
     }
 
     private func openStorageFolder() {
-        let applicationSupportURL =
-            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("Library/Application Support", isDirectory: true)
-        let storageURL = applicationSupportURL.appendingPathComponent("JustNow", isDirectory: true)
+        let storageURL = PrivateStorageProtection.defaultStorageDirectory
         try? FileManager.default.createDirectory(
             at: storageURL,
             withIntermediateDirectories: true,

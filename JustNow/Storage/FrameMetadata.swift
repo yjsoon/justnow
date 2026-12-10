@@ -5,12 +5,64 @@
 
 import Foundation
 
+nonisolated struct SafePayloadFilename: RawRepresentable, Hashable, Codable, Sendable, CustomStringConvertible {
+    let rawValue: String
+
+    init?(rawValue: String) {
+        guard FrameStoreFilename.isSafe(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let valid = SafePayloadFilename(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsafe frame payload filename"
+            )
+        }
+        self = valid
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    var collisionKey: String {
+        FrameStoreFilename.collisionKey(rawValue)
+    }
+
+    var pathExtension: String {
+        (rawValue as NSString).pathExtension
+    }
+
+    var description: String {
+        rawValue
+    }
+
+    static func fullImage(for id: UUID) -> SafePayloadFilename {
+        SafePayloadFilename(rawValue: "\(id.uuidString).jpg")!
+    }
+
+    static func thumbnail(for id: UUID) -> SafePayloadFilename {
+        SafePayloadFilename(rawValue: "\(id.uuidString)_thumb.jpg")!
+    }
+}
+
+extension URL {
+    nonisolated func appendingPathComponent(_ filename: SafePayloadFilename) -> URL {
+        appendingPathComponent(filename.rawValue)
+    }
+}
+
 nonisolated struct FrameMetadata: Codable, Identifiable, Sendable {
     let id: UUID
     let timestamp: Date
     let hash: UInt64
-    let filename: String
-    let thumbnailFilename: String
+    let filename: SafePayloadFilename
+    let thumbnailFilename: SafePayloadFilename
     let fileSize: Int64
     /// Stable display identifier. Nil for frames captured before multi-display support;
     /// treated as belonging to the primary display when surfaced.
@@ -63,11 +115,6 @@ nonisolated struct TimelineEntry: Identifiable, Sendable, Equatable {
     var id: UUID { span.id }
 }
 
-nonisolated struct TimelineSpanBounds: Equatable {
-    let start: Date
-    let end: Date
-}
-
 nonisolated struct FrameCoverageIntervalStatistics: Sendable, Equatable {
     let oldest: Date?
     let newest: Date?
@@ -110,7 +157,11 @@ nonisolated enum FrameCoverageCalculator {
 
     private struct NamedEntry {
         let entry: TimelineEntry
-        let bounds: TimelineSpanBounds
+    }
+
+    private struct Interval {
+        let start: Date
+        let end: Date
     }
 
     static func calculate(
@@ -128,9 +179,11 @@ nonisolated enum FrameCoverageCalculator {
             let durableValues = durable[key] ?? []
             let volatileValues = volatile[key] ?? []
             let allValues = combined[key] ?? []
-            let named = allValues.map { NamedEntry(entry: $0, bounds: timelineSpanBounds(for: $0)) }
+            let named = allValues.map(NamedEntry.init(entry:))
                 .sorted { lhs, rhs in
-                    if lhs.bounds.end != rhs.bounds.end { return lhs.bounds.end > rhs.bounds.end }
+                    if lhs.entry.span.observedThroughAt != rhs.entry.span.observedThroughAt {
+                        return lhs.entry.span.observedThroughAt > rhs.entry.span.observedThroughAt
+                    }
                     return lhs.entry.span.id.uuidString < rhs.entry.span.id.uuidString
                 }
             let displayName = named.lazy.compactMap {
@@ -171,7 +224,7 @@ nonisolated enum FrameCoverageCalculator {
             let volatileValues = volatile[key] ?? []
             let volatileStatistics = intervalStatistics(for: volatileValues)
             let newestVolatileName = volatileValues
-                .sorted { timelineSpanBounds(for: $0).end > timelineSpanBounds(for: $1).end }
+                .sorted { $0.span.observedThroughAt > $1.span.observedThroughAt }
                 .lazy
                 .compactMap { $0.span.displayName ?? $0.frame.displayName }
                 .first
@@ -194,22 +247,24 @@ nonisolated enum FrameCoverageCalculator {
     static func intervalStatistics(
         for entries: [TimelineEntry]
     ) -> FrameCoverageIntervalStatistics {
-        intervalStatistics(forBounds: entries.map(timelineSpanBounds(for:)))
+        intervalStatistics(
+            forIntervals: entries.map { Interval(start: $0.span.startedAt, end: $0.span.observedThroughAt) }
+        )
     }
 
     private static func intervalStatistics(
-        forBounds bounds: [TimelineSpanBounds]
+        forIntervals intervals: [Interval]
     ) -> FrameCoverageIntervalStatistics {
-        let sorted = bounds.sorted { lhs, rhs in
+        let sorted = intervals.sorted { lhs, rhs in
             if lhs.start != rhs.start { return lhs.start < rhs.start }
             return lhs.end < rhs.end
         }
         guard var current = sorted.first else { return .empty }
 
-        var merged: [TimelineSpanBounds] = []
+        var merged: [Interval] = []
         for interval in sorted.dropFirst() {
             if interval.start <= current.end {
-                current = TimelineSpanBounds(start: current.start, end: max(current.end, interval.end))
+                current = Interval(start: current.start, end: max(current.end, interval.end))
             } else {
                 merged.append(current)
                 current = interval
@@ -225,16 +280,6 @@ nonisolated enum FrameCoverageCalculator {
         )
     }
 
-}
-
-/// Durable spans normally advance monotonically, but imported data and wall
-/// clock adjustments can produce a reversed pair. All browsing, filtering,
-/// and search boundaries use this normalised interval.
-nonisolated func timelineSpanBounds(for entry: TimelineEntry) -> TimelineSpanBounds {
-    TimelineSpanBounds(
-        start: min(entry.span.startedAt, entry.span.observedThroughAt),
-        end: max(entry.span.startedAt, entry.span.observedThroughAt)
-    )
 }
 
 /// Read-only compatibility model for importing pre-SQLite `manifest.json`

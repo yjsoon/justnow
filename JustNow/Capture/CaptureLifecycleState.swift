@@ -6,42 +6,41 @@ struct CaptureLifecycleState {
     private(set) var isPausedForSession = false
     private(set) var wasCapturingBeforeLock = false
     private(set) var isPausedForLock = false
+    private(set) var wasCapturingBeforeSleep = false
 
     func canStartCapture(isOverlayVisible: Bool) -> Bool {
-        !isUserPaused
-            && !isPausedForOverlay
-            && !isPausedForSession
-            && !isPausedForLock
-            && !isOverlayVisible
+        blockReason(isOverlayVisible: isOverlayVisible) == nil
     }
 
-    func blockedStatus(isOverlayVisible: Bool, includeOverlay: Bool = true) -> String? {
+    func blockReason(isOverlayVisible: Bool, includeOverlay: Bool = true) -> CaptureBlockReason? {
         if isUserPaused {
-            return "Paused (User)"
+            return .userPaused
         }
         if includeOverlay, isPausedForOverlay || isOverlayVisible {
-            return "Paused (Overlay)"
+            return .overlay
         }
         if isPausedForSession {
-            return "Session Inactive"
+            return .sessionInactive
         }
         if isPausedForLock {
-            return "Screen Locked"
+            return .screenLocked
         }
         return nil
     }
 
+    func blockedStatus(isOverlayVisible: Bool, includeOverlay: Bool = true) -> CaptureStatus? {
+        blockReason(isOverlayVisible: isOverlayVisible, includeOverlay: includeOverlay)?.status
+    }
+
     func shouldRestartAfterUnexpectedStop(isOverlayVisible: Bool) -> Bool {
-        !isOverlayVisible
-            && !isPausedForOverlay
-            && !isPausedForSession
-            && !isPausedForLock
-            && !isUserPaused
+        canStartCapture(isOverlayVisible: isOverlayVisible)
     }
 
     mutating func toggleUserPause() -> Bool {
         isUserPaused.toggle()
-        if !isUserPaused {
+        if isUserPaused {
+            wasCapturingBeforeSleep = false
+        } else {
             // A blocked start request is consumed, so keep explicit resume
             // intent with each temporary pause owner until its gate clears.
             if isPausedForOverlay { wasCapturingBeforeOverlay = true }
@@ -49,6 +48,25 @@ struct CaptureLifecycleState {
             if isPausedForLock { wasCapturingBeforeLock = true }
         }
         return isUserPaused
+    }
+
+    /// Remembers active or pending capture across system/screen sleep so a
+    /// subsequent session resign or lock while asleep does not lose resume intent.
+    mutating func noteSleep(shouldResumeCapture: Bool) {
+        if shouldResumeCapture, !isUserPaused {
+            wasCapturingBeforeSleep = true
+        }
+    }
+
+    /// Propagates sleep resume intent into any temporary blockers still active
+    /// when wake arrives, then clears the sleep flag.
+    mutating func consumeSleepResume() {
+        guard wasCapturingBeforeSleep else { return }
+        wasCapturingBeforeSleep = false
+        guard !isUserPaused else { return }
+        if isPausedForOverlay { wasCapturingBeforeOverlay = true }
+        if isPausedForSession { wasCapturingBeforeSession = true }
+        if isPausedForLock { wasCapturingBeforeLock = true }
     }
 
     mutating func pauseForSession(captureWasActive: Bool, shouldResumeCapture: Bool) -> Bool {

@@ -18,7 +18,7 @@ final class CaptureEventController {
     private let scheduleStart: (CaptureStartRequest) -> Void
     private let cancelPendingStart: () -> Void
     private let scheduleStop: (CaptureStopRequest) -> Void
-    private let updateStatus: (String) -> Void
+    private let updateStatus: (CaptureStatus) -> Void
     private let enableBlackFrameFilter: (TimeInterval) -> Void
     private let endForegroundActivity: () -> Void
     private let updatePauseMenu: (Bool) -> Void
@@ -29,7 +29,7 @@ final class CaptureEventController {
         scheduleStart: @escaping (CaptureStartRequest) -> Void,
         cancelPendingStart: @escaping () -> Void,
         scheduleStop: @escaping (CaptureStopRequest) -> Void,
-        updateStatus: @escaping (String) -> Void,
+        updateStatus: @escaping (CaptureStatus) -> Void,
         enableBlackFrameFilter: @escaping (TimeInterval) -> Void,
         endForegroundActivity: @escaping () -> Void,
         updatePauseMenu: @escaping (Bool) -> Void,
@@ -57,29 +57,28 @@ final class CaptureEventController {
         lifecycle.canStartCapture(isOverlayVisible: context().isOverlayVisible)
     }
 
-    func blockedStatus(includeOverlay: Bool = true) -> String? {
-        lifecycle.blockedStatus(
+    func blockReason(includeOverlay: Bool = true) -> CaptureBlockReason? {
+        lifecycle.blockReason(
             isOverlayVisible: context().isOverlayVisible,
             includeOverlay: includeOverlay
         )
     }
 
+    func blockedStatus(includeOverlay: Bool = true) -> CaptureStatus? {
+        blockReason(includeOverlay: includeOverlay)?.status
+    }
+
     func blockedSessionEndReason(includeOverlay: Bool = true) -> CaptureSessionEndReason {
-        let current = context()
-        if lifecycle.isUserPaused { return .paused }
-        if includeOverlay, lifecycle.isPausedForOverlay || current.isOverlayVisible {
-            return .overlay
-        }
-        if lifecycle.isPausedForSession { return .sessionInactive }
-        if lifecycle.isPausedForLock { return .screenLock }
-        return .paused
+        blockReason(includeOverlay: includeOverlay)?.sessionEndReason ?? .paused
     }
 
     func handleSleep() {
+        let current = context()
+        lifecycle.noteSleep(shouldResumeCapture: hasActiveOrPendingResumeIntent(current))
         cancelPendingStart()
         scheduleStop(
             CaptureStopRequest(
-                status: "Sleeping...",
+                status: .sleeping,
                 logMessage: "Capture paused for system sleep",
                 sessionEndReason: .sleep
             )
@@ -87,15 +86,18 @@ final class CaptureEventController {
     }
 
     func handleWake() {
+        lifecycle.consumeSleepResume()
         enableBlackFrameFilter(5)
         scheduleResume(reason: "system wake")
     }
 
     func handleScreenSleep() {
+        let current = context()
+        lifecycle.noteSleep(shouldResumeCapture: hasActiveOrPendingResumeIntent(current))
         cancelPendingStart()
         scheduleStop(
             CaptureStopRequest(
-                status: "Screen Off",
+                status: .screenOff,
                 logMessage: "Capture paused for screen sleep",
                 sessionEndReason: .screenSleep
             )
@@ -103,6 +105,7 @@ final class CaptureEventController {
     }
 
     func handleScreenWake() {
+        lifecycle.consumeSleepResume()
         enableBlackFrameFilter(5)
         scheduleResume(reason: "screen wake")
     }
@@ -113,6 +116,7 @@ final class CaptureEventController {
             current.isCapturing
             || current.isSetupCaptureInProgress
             || current.hasPendingStart
+            || lifecycle.wasCapturingBeforeSleep
             || (lifecycle.isPausedForOverlay && lifecycle.wasCapturingBeforeOverlay)
             || (lifecycle.isPausedForSession && lifecycle.wasCapturingBeforeSession)
         _ = lifecycle.pauseForLock(
@@ -124,7 +128,7 @@ final class CaptureEventController {
         cancelPendingStart()
         scheduleStop(
             CaptureStopRequest(
-                status: "Screen Locked",
+                status: .screenLocked,
                 logMessage: "Capture paused because the screen locked",
                 sessionEndReason: .screenLock
             )
@@ -141,19 +145,19 @@ final class CaptureEventController {
     func retryResumeUntilUnlocked() {
         scheduleStart(
             CaptureStartRequest(
-                status: "Screen Locked",
+                status: .screenLocked,
                 initialDelay: .seconds(2),
                 attempt: CaptureStartAttempt(
                     successMessage: "Capture resumed after waiting for unlock",
                     failurePrefix: "Failed to resume capture after waiting for unlock",
-                    failureStatus: "Error"
+                    failureStatus: .error
                 ),
                 retry: CaptureStartRetryPolicy(
                     delay: .seconds(3),
                     attempt: CaptureStartAttempt(
                         successMessage: "Capture resumed on retry",
                         failurePrefix: "Retry also failed",
-                        failureStatus: "Failed"
+                        failureStatus: .failed
                     )
                 )
             )
@@ -166,6 +170,7 @@ final class CaptureEventController {
             current.isCapturing
             || current.isSetupCaptureInProgress
             || current.hasPendingStart
+            || lifecycle.wasCapturingBeforeSleep
             || (lifecycle.isPausedForOverlay && lifecycle.wasCapturingBeforeOverlay)
             || hasLockResumeIntent
         let shouldStopCapture = lifecycle.pauseForSession(
@@ -179,7 +184,7 @@ final class CaptureEventController {
         guard shouldStopCapture else { return }
         scheduleStop(
             CaptureStopRequest(
-                status: "Session Inactive",
+                status: .sessionInactive,
                 logMessage: "Capture paused because the login session resigned active",
                 sessionEndReason: .sessionInactive
             )
@@ -202,19 +207,19 @@ final class CaptureEventController {
         // longer delay before giving up and stranding capture in "Stopped".
         scheduleStart(
             CaptureStartRequest(
-                status: "Restarting...",
+                status: .restarting,
                 initialDelay: .seconds(2),
                 attempt: CaptureStartAttempt(
                     successMessage: "Capture restarted successfully",
                     failurePrefix: "Failed to restart capture",
-                    failureStatus: "Stopped"
+                    failureStatus: .stopped
                 ),
                 retry: CaptureStartRetryPolicy(
                     delay: .seconds(15),
                     attempt: CaptureStartAttempt(
                         successMessage: "Capture restarted on delayed retry",
                         failurePrefix: "Delayed restart retry also failed",
-                        failureStatus: "Stopped"
+                        failureStatus: .stopped
                     )
                 )
             )
@@ -227,7 +232,7 @@ final class CaptureEventController {
 
         let current = context()
         guard current.hasCaptureManager else {
-            updateStatus(isUserPaused ? "Paused (User)" : "Starting...")
+            updateStatus(isUserPaused ? .pausedByUser : .starting)
             return
         }
 
@@ -235,7 +240,7 @@ final class CaptureEventController {
             cancelPendingStart()
             scheduleStop(
                 CaptureStopRequest(
-                    status: "Paused (User)",
+                    status: .pausedByUser,
                     logMessage: "Capture paused by user",
                     sessionEndReason: .paused
                 )
@@ -261,6 +266,7 @@ final class CaptureEventController {
             current.isCapturing
             || current.isSetupCaptureInProgress
             || current.hasPendingStart
+            || lifecycle.wasCapturingBeforeSleep
             || (lifecycle.isPausedForSession && lifecycle.wasCapturingBeforeSession)
             || hasLockResumeIntent
         let shouldStopCapture = lifecycle.pauseForOverlay(
@@ -274,7 +280,7 @@ final class CaptureEventController {
         guard shouldStopCapture else { return }
         scheduleStop(
             CaptureStopRequest(
-                status: "Paused (Overlay)",
+                status: .pausedForOverlay,
                 logMessage: "Capture paused while overlay is visible",
                 sessionEndReason: .overlay
             )
@@ -286,12 +292,12 @@ final class CaptureEventController {
 
         scheduleStart(
             CaptureStartRequest(
-                status: "Resuming...",
+                status: .resuming,
                 includeOverlayInBlockedStatus: false,
                 attempt: CaptureStartAttempt(
                     successMessage: "Capture resumed after overlay",
                     failurePrefix: "Failed to resume capture after overlay",
-                    failureStatus: "Error"
+                    failureStatus: .error
                 )
             )
         )
@@ -301,22 +307,31 @@ final class CaptureEventController {
         lifecycle.isPausedForLock && lifecycle.wasCapturingBeforeLock
     }
 
+    private func hasActiveOrPendingResumeIntent(_ current: CaptureEventContext) -> Bool {
+        current.isCapturing
+            || current.isSetupCaptureInProgress
+            || current.hasPendingStart
+            || (lifecycle.isPausedForOverlay && lifecycle.wasCapturingBeforeOverlay)
+            || (lifecycle.isPausedForSession && lifecycle.wasCapturingBeforeSession)
+            || hasLockResumeIntent
+    }
+
     private func scheduleResume(reason: String) {
         scheduleStart(
             CaptureStartRequest(
-                status: "Resuming...",
+                status: .resuming,
                 initialDelay: .seconds(2),
                 attempt: CaptureStartAttempt(
                     successMessage: "Capture resumed after \(reason)",
                     failurePrefix: "Failed to resume capture after \(reason)",
-                    failureStatus: "Error"
+                    failureStatus: .error
                 ),
                 retry: CaptureStartRetryPolicy(
                     delay: .seconds(3),
                     attempt: CaptureStartAttempt(
                         successMessage: "Capture resumed on retry",
                         failurePrefix: "Retry also failed",
-                        failureStatus: "Failed"
+                        failureStatus: .failed
                     )
                 )
             )
