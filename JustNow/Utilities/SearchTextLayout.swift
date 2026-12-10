@@ -47,8 +47,14 @@ nonisolated struct SearchTextLayout: Codable, Sendable {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawTokens.isEmpty else {
             guard !trimmedQuery.isEmpty else { return [] }
+            // Align with TextCache's punctuation-only SQLite `instr(lower(text), lower(?))`
+            // path: match exact lowered Unicode scalars without compatibility folding.
+            let loweredQuery = trimmedQuery.lowercased().unicodeScalars
             return lines.compactMap { line in
-                Self.containsLiteralMatch(in: line.text, needle: trimmedQuery) ? line.rect : nil
+                Self.containsUnicodeScalars(
+                    in: line.text.lowercased().unicodeScalars,
+                    needle: loweredQuery
+                ) ? line.rect : nil
             }
         }
 
@@ -88,14 +94,17 @@ nonisolated struct SearchTextLayout: Codable, Sendable {
             return rects
         }
 
-        // Last-resort literal fallback when non-ASCII tokens span combining
-        // sequences or script boundaries that split differently in OCR boxes.
-        guard queryTokens.contains(where: \.isNonASCII), !trimmedQuery.isEmpty else {
+        // Last-resort literal fallback when OCR boxes or FTS5 token boundaries
+        // split combining sequences or non-ASCII text differently from Foundation
+        // (for example, FTS5 splits `"a\u{0305}bc"` into `"a"` and `"bc"`).
+        guard !trimmedQuery.isEmpty else {
             return []
         }
 
+        let queryHasNonASCII = queryTokens.contains(where: \.isNonASCII)
         return lines.compactMap { line in
-            Self.containsLiteralMatch(in: line.text, needle: trimmedQuery) ? line.rect : nil
+            guard queryHasNonASCII || !line.text.allSatisfy(\.isASCII) else { return nil }
+            return Self.containsLiteralMatch(in: line.text, needle: trimmedQuery) ? line.rect : nil
         }
     }
 

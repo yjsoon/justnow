@@ -1714,6 +1714,7 @@ final class FrameStoreTests: XCTestCase {
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let payload: [String: Any] = [
+            "version": 2,
             "frames": [[
                 "id": UUID().uuidString,
                 "timestamp": 1_000,

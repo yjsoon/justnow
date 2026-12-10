@@ -259,6 +259,51 @@ final class SearchTextLayoutTests: XCTestCase {
         }
     }
 
+    func testPunctuationOnlyHighlightMatchesLiteralSearchWithoutCompatibilityFolding() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SearchPunctuationTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = TextCache(directory: directory)
+
+        let asciiID = UUID()
+        let fullwidthID = UUID()
+        await cache.setText("!", for: asciiID, timestamp: Date())
+        await cache.setText("！", for: fullwidthID, timestamp: Date())
+        let matched = try await cache.searchFrameIDs(matching: "!", limit: 10)
+        XCTAssertEqual(matched, [asciiID])
+
+        let asciiRect = CGRect(x: 0.1, y: 0.2, width: 0.2, height: 0.1)
+        let fullwidthRect = CGRect(x: 0.1, y: 0.6, width: 0.2, height: 0.1)
+        let layout = SearchTextLayout(lines: [
+            SearchTextLine(text: "!", rect: asciiRect, words: []),
+            SearchTextLine(text: "！", rect: fullwidthRect, words: []),
+        ])
+
+        XCTAssertEqual(layout.highlightRects(matching: "!"), [asciiRect])
+        XCTAssertEqual(layout.highlightRects(matching: "！"), [fullwidthRect])
+    }
+
+    func testASCIIQueryHighlightsFTSCombiningMarkSplitWithoutWordBoxes() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SearchCombiningSplitTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = TextCache(directory: directory)
+
+        let id = UUID()
+        await cache.setText("a\u{0305}bc", for: id, timestamp: Date())
+        let matched = try await cache.searchFrameIDs(matching: "bc", limit: 10)
+        XCTAssertTrue(matched.contains(id))
+
+        let combiningRect = CGRect(x: 0.1, y: 0.3, width: 0.4, height: 0.1)
+        let asciiRect = CGRect(x: 0.1, y: 0.6, width: 0.4, height: 0.1)
+        let layout = SearchTextLayout(lines: [
+            SearchTextLine(text: "a\u{0305}bc", rect: combiningRect, words: []),
+            SearchTextLine(text: "abc", rect: asciiRect, words: []),
+        ])
+
+        XCTAssertEqual(layout.highlightRects(matching: "bc"), [combiningRect])
+    }
+
     // MARK: - Fixtures
 
     private let menuRect = CGRect(x: 0.12, y: 0.55, width: 0.14, height: 0.08)

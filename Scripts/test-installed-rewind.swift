@@ -115,6 +115,25 @@ func verifyPrivacy(markers: [Int]) throws {
     }
 }
 
+final class LaunchResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var app: NSRunningApplication?
+    private var error: Error?
+
+    func store(app: NSRunningApplication?, error: Error?) {
+        lock.lock()
+        self.app = app
+        self.error = error
+        lock.unlock()
+    }
+
+    func snapshot() -> (app: NSRunningApplication?, error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (app, error)
+    }
+}
+
 func run() throws {
     var virtualized: Int32 = 0
     var size = MemoryLayout.size(ofValue: virtualized)
@@ -211,12 +230,32 @@ func run() throws {
             try shows { attribute($0, kAXRoleAttribute) as? String == kAXTextFieldRole &&
                 attribute($0, kAXValueAttribute) as? String == String(number) }
         }
+        // Let the 220ms search debounce settle so any intermediate prefix hit is superseded.
+        pump(until: Date(timeIntervalSinceNow: 0.45))
     }
-    func hasSearchHits() throws -> Bool {
-        try shows { element in
+    func hasSearchHits(for marker: Int) throws -> Bool {
+        let fieldMatches = try shows {
+            attribute($0, kAXRoleAttribute) as? String == kAXTextFieldRole &&
+                attribute($0, kAXValueAttribute) as? String == String(marker)
+        }
+        guard fieldMatches else { return false }
+        let isStillSearching = try shows {
+            attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole &&
+                attribute($0, kAXValueAttribute) as? String == "Searching…"
+        }
+        guard !isStillSearching else { return false }
+        return try shows { element in
             guard attribute(element, kAXRoleAttribute) as? String == kAXStaticTextRole,
                   let value = attribute(element, kAXValueAttribute) as? String else { return false }
             return value.range(of: #"^[1-9][0-9]* found\b"#, options: .regularExpression) != nil
+        }
+    }
+    func clearResultsWithAbsentMarker(_ markers: inout [Int]) throws {
+        let absent = Int.random(in: 710_000_000..<799_999_999)
+        markers.append(absent)
+        try search(absent)
+        try wait("Absent marker did not produce No matches found.") {
+            try shows { attribute($0, kAXValueAttribute) as? String == "No matches found" }
         }
     }
     func openOverlayAndFocusSearch() throws {
@@ -301,7 +340,9 @@ func run() throws {
             try shows { attribute($0, kAXValueAttribute) as? String == "No matches found" }
         }
         try search(marker)
-        try wait("Phase \(phase): captured marker was not found.", seconds: 45, until: hasSearchHits)
+        try wait("Phase \(phase): captured marker was not found.", seconds: 45) {
+            try hasSearchHits(for: marker)
+        }
         try dismissSearchAndOverlay()
         print("PASS phase \(phase): capture → global shortcut → search miss and hit → dismiss")
     }
@@ -333,8 +374,11 @@ func run() throws {
     allMarkers.append(resumedMarker)
     try showMarker(resumedMarker, background: .systemTeal, text: .black, yRatio: 0.45, seconds: 20)
     try openOverlayAndFocusSearch()
+    try clearResultsWithAbsentMarker(&allMarkers)
     try search(resumedMarker)
-    try wait("Resumed marker was not captured after resuming.", seconds: 45, until: hasSearchHits)
+    try wait("Resumed marker was not captured after resuming.", seconds: 45) {
+        try hasSearchHits(for: resumedMarker)
+    }
     try dismissSearchAndOverlay()
     print("PASS pause/resume: paused marker absent, resumed marker captured and found")
 
@@ -347,35 +391,39 @@ func run() throws {
     try wait("JustNow did not exit gracefully.", seconds: 15) { app.isTerminated }
 
     let launchConfig = NSWorkspace.OpenConfiguration()
-    var launchedApp: NSRunningApplication?
-    var launchError: Error?
+    let launchResult = LaunchResultBox()
+    var relaunchedApp: NSRunningApplication?
     let appURL = URL(fileURLWithPath: "/Applications/JustNow.app")
     NSWorkspace.shared.openApplication(at: appURL, configuration: launchConfig) { running, error in
-        launchedApp = running
-        launchError = error
+        launchResult.store(app: running, error: error)
     }
     try wait("JustNow did not relaunch from /Applications.", seconds: 15) {
-        if let launchError { throw SmokeFailure("Relaunch failed: \(launchError)") }
-        if let running = launchedApp, !running.isTerminated, running.processIdentifier != oldPID {
+        let (callbackApp, callbackError) = launchResult.snapshot()
+        if let callbackError { throw SmokeFailure("Relaunch failed: \(callbackError)") }
+        if let running = callbackApp, !running.isTerminated, running.processIdentifier != oldPID {
+            relaunchedApp = running
             return true
         }
         let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "sg.tk.JustNow")
             .filter { $0.bundleURL?.path == "/Applications/JustNow.app" && $0.processIdentifier != oldPID }
         if let first = candidates.first {
-            launchedApp = first
+            relaunchedApp = first
             return true
         }
         return false
     }
-    app = launchedApp!
+    app = relaunchedApp!
     try verifyRunningAppCode(app, expectedCDHashHex: hex)
     ax = AXUIElementCreateApplication(app.processIdentifier)
     try wait("Relaunched JustNow did not become Capture: Active.", seconds: 20) {
         (try? statusMenuHasItem(titled: "Capture: Active")) == true && (try? windows().isEmpty) == true
     }
     try openOverlayAndFocusSearch()
+    try clearResultsWithAbsentMarker(&allMarkers)
     try search(resumedMarker)
-    try wait("Pre-quit marker did not survive graceful quit and relaunch.", seconds: 25, until: hasSearchHits)
+    try wait("Pre-quit marker did not survive graceful quit and relaunch.", seconds: 25) {
+        try hasSearchHits(for: resumedMarker)
+    }
     try dismissSearchAndOverlay()
     try verifyPrivacy(markers: allMarkers)
     print("PASS relaunch durability: pre-quit marker survived graceful quit and relaunch")
