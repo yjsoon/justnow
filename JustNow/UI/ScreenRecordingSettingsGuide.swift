@@ -235,7 +235,7 @@ struct ScreenRecordingSettingsGuideView: View {
                 .accessibilityLabel("Hide this hint")
             }
 
-            Text("Select \(appName) in Applications, then click Add. Already in the list? Just turn it on.")
+            Text("Select \(appName), usually in Applications, then click Add. Already in the list? Just turn it on.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
