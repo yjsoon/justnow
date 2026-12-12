@@ -9,6 +9,8 @@
 .demo-player {
   overflow: hidden;
   aspect-ratio: 16 / 10;
+  max-width: 160svh;
+  margin-inline: auto;
   border-radius: 10px;
   border: 1px solid var(--border);
   box-shadow: 0 4px 24px var(--shadow-subtle);

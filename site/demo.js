@@ -65,7 +65,9 @@
   // Playing starts only in view: bring the video back when it has scrolled
   // away, so the observer can pause it again when the visitor leaves.
   function reveal() {
-    if (!inView) demo.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
+    if (inView) return;
+    const target = demo.offsetHeight > window.innerHeight ? video : demo;
+    target.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
   }
 
   function pick(i) {
