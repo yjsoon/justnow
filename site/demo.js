@@ -10,6 +10,8 @@
   const chapterButtons = [...demo.querySelectorAll("[data-chapter]")];
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+  // The intro precedes chapter zero, so links and the loop skip it.
+  const intro = { name: "intro", caption: "Quit before saving? Rewind to copy what you typed." };
   const chapters = [
     { name: "rewind", caption: "Oops, <kbd>&#8984;Q</kbd>. <kbd>&#8984;&#8997;J</kbd>, <kbd>&larr;</kbd>, and it&rsquo;s back." },
     { name: "text", caption: "Drag over it. Copied, ready to paste." },
@@ -43,7 +45,7 @@
 
   function show(i, play) {
     current = i;
-    const { name, caption: text } = chapters[i];
+    const { name, caption: text } = i === -1 ? intro : chapters[i];
     video.src = `/assets/demo/${name}.mp4`;
     video.poster = `/assets/demo/${name}.jpg`;
     caption.innerHTML = text;
@@ -86,11 +88,11 @@
     playButton.focus({ preventScroll: true });
   }));
 
-  show(0, false);
+  show(reduceMotion ? 0 : -1, false);
   // Start when the player scrolls into view; pause when it leaves.
   new IntersectionObserver((entries) => {
     for (const entry of entries) {
-      inView = entry.isIntersecting;
+      inView = entry.intersectionRatio >= 0.5;
       if (inView && !userPaused && !reduceMotion) video.play().catch(() => {});
       else if (!inView) video.pause();
     }
