@@ -2,8 +2,10 @@ import AppKit
 import SwiftUI
 
 /// A small hint docked beside System Settings while the user grants Screen
-/// Recording. It never covers the app list or its `+` button. Its JustNow row
-/// can also be dragged into the list where macOS still accepts drops.
+/// Recording. It never covers the app list or its `+` button, which is how
+/// JustNow gets into the list: macOS 27.3 no longer adds apps that call
+/// `CGRequestScreenCaptureAccess()`, and dropping an app on the list is
+/// reported to fail there.
 ///
 /// It only shows while System Settings is frontmost. It closes when the user
 /// explicitly comes back to JustNow (reopening it, its menu, or its alerts),
@@ -26,16 +28,6 @@ final class ScreenRecordingSettingsGuide {
     /// The alert's frame; the first placement grows out of it.
     private var launchFrame: CGRect?
     private var isAnimatingIn = false
-    /// A drag from the guide's row is in flight. Hiding or closing the panel
-    /// then would cancel the drop, so both wait until it ends.
-    var isDragging = false {
-        didSet {
-            guard !isDragging, let reason = closeAfterDrag else { return }
-            closeAfterDrag = nil
-            close(reason)
-        }
-    }
-    private var closeAfterDrag: CloseReason?
 
     /// Why the guide closed, logged without content so a report shows which
     /// path ended it. Only explicit returns to JustNow and × close it: macOS
@@ -62,11 +54,6 @@ final class ScreenRecordingSettingsGuide {
 
     func close(_ reason: CloseReason) {
         guard panel != nil else { return }
-        guard !isDragging else {
-            closeAfterDrag = reason
-            DiagnosticsLog.shared.log("Permission", "Screen Recording guide close deferred until drag ends; reason=\(reason.rawValue)")
-            return
-        }
         DiagnosticsLog.shared.log("Permission", "Screen Recording guide closed; reason=\(reason.rawValue)")
         followTimer?.invalidate()
         followTimer = nil
@@ -77,7 +64,7 @@ final class ScreenRecordingSettingsGuide {
     }
 
     private func follow() {
-        guard let panel, !isDragging else { return }
+        guard let panel else { return }
 
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.systemSettingsBundleID else {
             panel.orderOut(nil)
@@ -167,8 +154,6 @@ final class ScreenRecordingSettingsGuide {
             ?? bundle.bundleURL.deletingPathExtension().lastPathComponent
         let content = ScreenRecordingSettingsGuideView(
             appName: appName,
-            appURL: bundle.bundleURL,
-            appIcon: NSWorkspace.shared.icon(forFile: bundle.bundleURL.path),
             onClose: onClose
         )
         let hostingView = ClickThroughHostingView(rootView: content)
@@ -227,17 +212,15 @@ enum ScreenRecordingSettingsGuideLayout {
 
 struct ScreenRecordingSettingsGuideView: View {
     let appName: String
-    let appURL: URL
-    let appIcon: NSImage
     let onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "switch.2")
+                Image(systemName: "plus.square")
                     .font(.system(size: 18))
                     .foregroundStyle(Color.accentColor)
-                Text("Turn on \(appName) in the list to allow Screen Recording")
+                Text("Click + below the list to add \(appName)")
                     .font(.system(size: 13, weight: .medium))
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -252,88 +235,15 @@ struct ScreenRecordingSettingsGuideView: View {
                 .accessibilityLabel("Hide this hint")
             }
 
-            Text("Not listed? Click + and choose \(appName) from Applications, or drag it in:")
+            Text("Select \(appName), usually in Applications, then click Add. Already in the list? Just turn it on.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 10) {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .frame(width: 28, height: 28)
-                Text(appName)
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Image(systemName: "hand.draw")
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 42)
-            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
-            .overlay(AppBundleDragSource(url: appURL, icon: appIcon))
-            .accessibilityElement(children: .combine)
-            .accessibilityHint("Drag into the Screen Recording list")
         }
         .padding(14)
         .frame(width: 260)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.separator.opacity(0.5)))
-    }
-}
-
-/// Starts a Finder-style drag of the app bundle, which the Screen Recording
-/// list accepts as a new entry.
-private struct AppBundleDragSource: NSViewRepresentable {
-    let url: URL
-    let icon: NSImage
-
-    func makeNSView(context: Context) -> DragView {
-        DragView(url: url, icon: icon)
-    }
-
-    func updateNSView(_ nsView: DragView, context: Context) {}
-
-    final class DragView: NSView, NSDraggingSource {
-        private let url: URL
-        private let icon: NSImage
-
-        init(url: URL, icon: NSImage) {
-            self.url = url
-            self.icon = icon
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-        // Keep the press here so the drag events that follow come to this view.
-        override func mouseDown(with event: NSEvent) {}
-
-        override func mouseDragged(with event: NSEvent) {
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let location = convert(event.locationInWindow, from: nil)
-            let side: CGFloat = 32
-            item.setDraggingFrame(
-                CGRect(x: location.x - side / 2, y: location.y - side / 2, width: side, height: side),
-                contents: icon
-            )
-            beginDraggingSession(with: [item], event: event, source: self)
-        }
-
-        func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
-            ScreenRecordingSettingsGuide.shared.isDragging = true
-        }
-
-        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            ScreenRecordingSettingsGuide.shared.isDragging = false
-        }
-
-        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-            context == .outsideApplication ? [.copy, .link, .generic] : []
-        }
     }
 }
 
