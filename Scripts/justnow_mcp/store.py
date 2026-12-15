@@ -290,23 +290,29 @@ def _search_text(
                 lambda text: all(token.casefold() in text.casefold() for token in other),
             )
         if other:
-            matched = [
-                row
-                for row in _fts(connection, ascii_tokens, None, since)
-                if all(token.casefold() in row["text"].casefold() for token in other)
-            ]
-            return matched[:limit]
-        return _fts(connection, ascii_tokens, limit, since)
+            # FTS can match a common ASCII token across the whole history.
+            # Walk that cursor until enough rows also contain the non-ASCII
+            # terms, then stop so the rest of the OCR text stays unread.
+            folded = [token.casefold() for token in other]
+            matched: list[sqlite3.Row] = []
+            for row in _iter_fts(connection, ascii_tokens, since):
+                text = row["text"]
+                if isinstance(text, str) and all(token in text.casefold() for token in folded):
+                    matched.append(row)
+                    if len(matched) >= limit:
+                        break
+            return matched
+        return list(_iter_fts(connection, ascii_tokens, since, limit=limit))
     except sqlite3.Error:
         raise StoreError("Could not search recognized text") from None
 
 
-def _fts(
+def _iter_fts(
     connection: sqlite3.Connection,
     tokens: list[str],
-    limit: int | None,
     since: float | None,
-) -> list[sqlite3.Row]:
+    limit: int | None = None,
+):
     sql = """
         SELECT frame_text.frame_id AS frame_id,
                frame_text.timestamp AS timestamp,
@@ -323,7 +329,11 @@ def _fts(
     if limit is not None:
         sql += " LIMIT ?"
         parameters.append(limit)
-    return list(connection.execute(sql, parameters))
+    cursor = connection.execute(sql, parameters)
+    try:
+        yield from cursor
+    finally:
+        cursor.close()
 
 
 def _scan(connection, limit, since, predicate) -> list[sqlite3.Row]:
@@ -368,26 +378,37 @@ def _frame_metadata(connection: sqlite3.Connection, frame_ids: list[str]) -> dic
 
 
 def _read_status(path: Path) -> dict[str, Any]:
+    """Return allowlisted status fields. Malformed values become absent, not a crash."""
+    try:
+        return _read_status_fields(path)
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return {}
+
+
+def _allowlisted(value: Any, allowed: set[str]) -> str | None:
+    if isinstance(value, str) and value in allowed:
+        return value
+    return None
+
+
+def _read_status_fields(path: Path) -> dict[str, Any]:
     if _is_symlink(path.parent) or _is_symlink(path) or not path.is_file():
         return {}
-    try:
-        raw = _read_limited(path, MAX_STATUS_BYTES)
-        import json
+    raw = _read_limited(path, MAX_STATUS_BYTES)
+    import json
 
-        payload = json.loads(raw)
-    except (OSError, UnicodeError, ValueError):
-        return {}
+    payload = json.loads(raw)
     if not isinstance(payload, dict) or payload.get("version") != STATUS_VERSION:
         return {}
     published: dict[str, Any] = {}
-    capture_status = payload.get("captureStatus")
-    if isinstance(capture_status, str) and capture_status in CAPTURE_STATUS_TOKENS:
+    capture_status = _allowlisted(payload.get("captureStatus"), CAPTURE_STATUS_TOKENS)
+    if capture_status is not None:
         published["captureStatus"] = capture_status
-    recording = payload.get("recording")
-    if recording in RECORDING_VALUES:
+    recording = _allowlisted(payload.get("recording"), RECORDING_VALUES)
+    if recording is not None:
         published["recording"] = recording
-    permission = payload.get("screenRecordingPermission")
-    if permission in PERMISSION_VALUES:
+    permission = _allowlisted(payload.get("screenRecordingPermission"), PERMISSION_VALUES)
+    if permission is not None:
         published["screenRecordingPermission"] = permission
     updated = _parse_time(payload.get("updatedAt"))
     if updated is not None:

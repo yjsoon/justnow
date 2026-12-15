@@ -305,6 +305,70 @@ class JustNowMCPTests(unittest.TestCase):
             [self.beta],
         )
 
+    def test_mixed_language_search_stops_after_enough_literal_matches(self):
+        root = Path(self._temporary.name) / "mixed-language-store"
+        root.mkdir()
+        connection = sqlite3.connect(root / "text_cache.sqlite")
+        connection.executescript(
+            """
+            CREATE TABLE frame_text (
+                frame_id TEXT PRIMARY KEY,
+                timestamp REAL NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE frame_text_fts USING fts5(
+                frame_id UNINDEXED,
+                text,
+                tokenize = 'unicode61 remove_diacritics 2'
+            );
+            """
+        )
+        rows = []
+        for index in range(10):
+            rows.append((f"FILL-{index}", 3_000_000_000 - index, f"common filler {index}"))
+        for index in range(5):
+            rows.append((f"HIT-{index}", 2_000_000_000 - index, f"common 東京 hit {index}"))
+        for index in range(2000):
+            rows.append((f"OLD-{index}", 1_000_000_000 - index, f"common older OLDER-ONLY {index}"))
+        connection.executemany(
+            "INSERT INTO frame_text (frame_id, timestamp, text) VALUES (?, ?, ?)",
+            rows,
+        )
+        connection.executemany(
+            "INSERT INTO frame_text_fts (frame_id, text) VALUES (?, ?)",
+            [(frame_id, text) for frame_id, _timestamp, text in rows],
+        )
+        connection.commit()
+        connection.close()
+
+        import justnow_mcp.store as store_module
+
+        seen = {"rows": 0}
+        original = store_module._iter_fts
+
+        def counting(*args, **kwargs):
+            for row in original(*args, **kwargs):
+                seen["rows"] += 1
+                yield row
+
+        store_module._iter_fts = counting
+        try:
+            server = JustNowServer(storage_directory=root, app_running=lambda: True)
+            body = _payload(
+                server.handle(
+                    _call("search_screen_history", {"query": "common 東京", "limit": 5})
+                )
+            )
+        finally:
+            store_module._iter_fts = original
+
+        self.assertEqual(
+            [item["captureId"] for item in body["matches"]],
+            [f"HIT-{index}" for index in range(5)],
+        )
+        self.assertNotIn("OLDER-ONLY", json.dumps(body))
+        self.assertEqual(seen["rows"], 15)
+
     def test_search_does_not_treat_the_query_as_sql(self):
         result = self.server.handle(
             _call(
@@ -446,6 +510,56 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(status["recording"], "unknown")
         self.assertIsNone(status["captureStatus"])
         self.assertEqual(status["screenRecordingPermission"], "granted")
+
+    def test_malformed_status_types_stay_inside_one_request(self):
+        (self.root / "agent-status.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "updatedAt": "2026-12-15T08:00:00Z",
+                    "captureStatus": ["active"],
+                    "recording": ["on"],
+                    "screenRecordingPermission": {"granted": True},
+                    "appVersion": ["1.5.10"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        status = _payload(self.server.handle(_call("get_app_status", {})))
+        follow_up = _payload(self.server.handle(_call("get_app_status", {})))
+        self.assertEqual(status["recording"], "unknown")
+        self.assertEqual(status["screenRecordingPermission"], "unknown")
+        self.assertIsNone(status["captureStatus"])
+        self.assertNotIn("appVersion", status)
+        self.assertEqual(status["statusPublishedAt"], "2026-12-15T08:00:00Z")
+        self.assertEqual(follow_up["recording"], "unknown")
+
+        completed = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "Scripts" / "justnow-mcp")],
+            input="".join(
+                json.dumps(message) + "\n"
+                for message in (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "get_app_status", "arguments": {}},
+                    },
+                    {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                )
+            ),
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env={**os.environ, "JUSTNOW_STORAGE_DIRECTORY": str(self.root)},
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        responses = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+        self.assertEqual([response["id"] for response in responses], [1, 2])
+        stdio_status = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(stdio_status["screenRecordingPermission"], "unknown")
+        self.assertNotIn("granted", json.dumps(stdio_status))
 
     def test_symlink_store_is_not_followed(self):
         outside = Path(self._temporary.name) / "outside-secret.txt"
