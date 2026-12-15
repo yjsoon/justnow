@@ -14,11 +14,15 @@ nonisolated enum AgentStatusFile {
     }
 
     static func write(_ status: CaptureStatus, hasScreenRecordingPermission: Bool, in directory: URL) throws {
+        let recordingStatuses: [CaptureStatus] = [.active, .starting, .resuming, .restarting]
+        let info = Bundle.main.infoDictionary
         let object: [String: Any] = [
             "captureStatus": String(describing: status),
-            "recording": status == .active,
+            "recording": recordingStatuses.contains(status),
             "screenRecordingPermission": hasScreenRecordingPermission,
             "updatedAt": ISO8601DateFormatter().string(from: Date()),
+            "appVersion": info?["CFBundleShortVersionString"] as? String ?? "unknown",
+            "appBuild": info?["CFBundleVersion"] as? String ?? "unknown",
         ]
         try FileManager.default.createDirectory(
             at: directory,
