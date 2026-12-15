@@ -5,6 +5,7 @@
 - Use `ScreenCaptureKit`, not deprecated `CGWindowListCreateImage`.
 - Keep pruning paused while the overlay is open so browsing does not lose its selected frame.
 - Durable images and metadata are owned by `FrameStore`/`FrameDatabase` (SQLite); `TextCache` stores OCR/search data. `manifest.json` is a legacy migration input, not the current persistence model.
+- `agent-status.json` in the storage directory is a no-content snapshot (recording on/off, Screen Recording permission, and capture status). The local MCP server in `Scripts/justnow-mcp` may read history and that snapshot only; it must not export images, database files, WAL/SHM sidecars, or credentials.
 - `HybridFrameRepository` keeps recent detail in memory with durable recovery points. Normal quit preserves the latest frame per display; other memory-only detail is temporary. Do not promise that all recent frames survive restart.
 - Preserve existing settings/history migrations and private-storage protections. Test persistence, recovery, retention, and deletion changes against injected temporary stores, never live history.
 - Avoid stacking custom permission guidance over the native TCC prompt. Wait for its resolution; preserve capture recovery behavior instead of treating every capture failure as revoked permission.

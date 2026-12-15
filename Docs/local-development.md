@@ -130,6 +130,40 @@ Installs over an Xcode-default-signed or missing app are not compared. Discovery
 
 The helper still calls `pkill`, replaces the app using `trash` and a copy, and attempts `open`. It does not wait for the asynchronous normal-quit flush, and a failed `open` only prints a warning. The pre-exit check and post-install smoke test above are required; a successful helper exit is insufficient. Script hardening is separate work, not an existing safeguard.
 
+## Local agent access
+
+`Scripts/justnow-mcp` is a stdio MCP server for an agent on the same Mac. It reads the local history store and does not upload screens, recognized text, or databases. Point an MCP client at it with the checkout path:
+
+```json
+{
+  "mcpServers": {
+    "justnow": {
+      "command": "python3",
+      "args": ["/absolute/path/to/JustNow/Scripts/justnow-mcp"]
+    }
+  }
+}
+```
+
+The server exposes four tools:
+
+- `search_screen_history` searches recognized text and returns capture ids, times, display names, and short snippets.
+- `list_recent_captures` lists recent captures as metadata (id, time, display, file size).
+- `read_capture_text` reads the recognized text for one capture id.
+- `get_app_status` reports recording on/off and Screen Recording permission.
+
+`get_app_status` reads `agent-status.json`, which JustNow writes when capture status changes. It contains no screen text. Until a build that writes the snapshot is running, the tool reports recording and permission as unknown. If the JustNow process is not running, recording is reported off.
+
+The server opens `frames.sqlite` and `text_cache.sqlite` under `~/Library/Application Support/JustNow`. It refuses symlinks and does not return filenames or paths. A checkpointed database is opened immutable, so no WAL or SHM file is created. When a WAL file is already present, recent commits are read without checkpointing that WAL back into the database. There is no image, database, or credential export. `JUSTNOW_STORAGE_DIRECTORY` overrides the store location for tests; leave it unset for normal use. Recent frames that exist only in memory are searchable once their text has been indexed, and are marked not durable when the metadata row is absent.
+
+Run the server checks from the repository root:
+
+```bash
+python3 -m unittest discover -s Scripts/tests -v
+```
+
+The status writer is an app type, so its XCTest (`AgentStatusPublisherTests`) runs with the Mac unit-test workflow in [this document](#build-and-test-without-replacing-the-app).
+
 ## Screen Recording and TCC recovery
 
 Keep both `/Applications/JustNow.app` and its signing identity stable to reduce permission churn. Never launch a raw unsigned test build as a substitute for real capture validation. Do not weaken or reset TCC, change identity, or delete history to make capture tests pass. The only exception is [seeding a disposable VM](#unattended-permissions-on-an-amp-mac-satellite); never run that script on a Mac that holds personal data.
