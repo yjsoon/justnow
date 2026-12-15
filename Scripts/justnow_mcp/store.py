@@ -235,10 +235,11 @@ class HistoryStore:
 def _connect_readonly(path: Path) -> sqlite3.Connection:
     """Open a history database without checkpointing or copying it.
 
-    A checkpointed store is opened immutable so SQLite does not create WAL or
-    SHM sidecars. A store with a real WAL is opened read-only so recent
-    commits stay visible, with checkpoint-on-close disabled so this process
-    does not rewrite the database or the WAL.
+    A checkpointed store with no WAL or SHM sidecars is opened immutable so
+    SQLite does not create sidecar files. A store with a WAL or SHM sidecar is
+    opened read-only so live writers stay locked and recent commits stay
+    visible, with checkpoint-on-close disabled so this process does not rewrite
+    the database or the WAL.
     """
     if _is_symlink(path):
         raise StoreError("Refusing to follow a symlinked JustNow store")
@@ -247,10 +248,10 @@ def _connect_readonly(path: Path) -> sqlite3.Connection:
     if _is_symlink(wal) or _is_symlink(shm):
         raise StoreError("Refusing to follow a symlinked JustNow store")
     try:
-        has_wal = wal.is_file() and wal.stat().st_size > 0
+        has_sidecars = wal.exists() or shm.exists()
     except OSError:
         raise StoreError("Could not read JustNow history") from None
-    mode = "mode=ro" if has_wal else "mode=ro&immutable=1"
+    mode = "mode=ro" if has_sidecars else "mode=ro&immutable=1"
     uri = "file:" + quote(path.as_posix(), safe="/:") + "?" + mode
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -289,29 +290,25 @@ def _search_text(
                 since,
                 lambda text: all(token.casefold() in text.casefold() for token in other),
             )
-        if other:
-            # FTS can match a common ASCII token across the whole history.
-            # Walk that cursor until enough rows also contain the non-ASCII
-            # terms, then stop so the rest of the OCR text stays unread.
-            folded = [token.casefold() for token in other]
-            matched: list[sqlite3.Row] = []
-            for row in _iter_fts(connection, ascii_tokens, since):
-                text = row["text"]
-                if isinstance(text, str) and all(token in text.casefold() for token in folded):
-                    matched.append(row)
-                    if len(matched) >= limit:
-                        break
-            return matched
-        return list(_iter_fts(connection, ascii_tokens, since, limit=limit))
+        return list(
+            _iter_fts(connection, ascii_tokens, since, limit=limit, required_substrings=other)
+        )
     except sqlite3.Error:
         raise StoreError("Could not search recognized text") from None
+
+
+def _contains_casefold(text: Any, needle: Any) -> int:
+    if not isinstance(text, str) or not isinstance(needle, str):
+        return 0
+    return int(needle in text.casefold())
 
 
 def _iter_fts(
     connection: sqlite3.Connection,
     tokens: list[str],
     since: float | None,
-    limit: int | None = None,
+    limit: int,
+    required_substrings: list[str] | tuple[str, ...] = (),
 ):
     sql = """
         SELECT frame_text.frame_id AS frame_id,
@@ -325,10 +322,13 @@ def _iter_fts(
     if since is not None:
         sql += " AND frame_text.timestamp >= ?"
         parameters.append(since)
-    sql += " ORDER BY frame_text.timestamp DESC"
-    if limit is not None:
-        sql += " LIMIT ?"
-        parameters.append(limit)
+    if required_substrings:
+        connection.create_function("contains_casefold", 2, _contains_casefold, deterministic=True)
+        for token in required_substrings:
+            sql += " AND contains_casefold(frame_text.text, ?)"
+            parameters.append(token.casefold())
+    sql += " ORDER BY frame_text.timestamp DESC LIMIT ?"
+    parameters.append(limit)
     cursor = connection.execute(sql, parameters)
     try:
         yield from cursor

@@ -367,7 +367,17 @@ class JustNowMCPTests(unittest.TestCase):
             [f"HIT-{index}" for index in range(5)],
         )
         self.assertNotIn("OLDER-ONLY", json.dumps(body))
-        self.assertEqual(seen["rows"], 15)
+        self.assertEqual(seen["rows"], 5)
+
+        executed_sql: list[str] = []
+        traced = sqlite3.connect(root / "text_cache.sqlite")
+        traced.row_factory = sqlite3.Row
+        traced.set_trace_callback(executed_sql.append)
+        try:
+            store_module._search_text(traced, "common 東京", 5, None)
+        finally:
+            traced.close()
+        self.assertTrue(any("LIMIT 5" in statement for statement in executed_sql))
 
     def test_search_does_not_treat_the_query_as_sql(self):
         result = self.server.handle(
@@ -753,6 +763,53 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(body["matches"][0]["displayName"], "WAL Display")
         self.assertNotIn(SECRET_FILENAME, json.dumps(body))
         self.assertEqual(_durable_bytes(root), before)
+
+    def test_truncated_live_wal_does_not_open_immutable(self):
+        from justnow_mcp.store import _connect_readonly
+
+        root = Path(self._temporary.name) / "truncated-wal-store"
+        root.mkdir()
+        db_path = root / "text_cache.sqlite"
+        writer = sqlite3.connect(db_path)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.executescript(
+                """
+                CREATE TABLE frame_text (
+                    frame_id TEXT PRIMARY KEY,
+                    timestamp REAL NOT NULL,
+                    text TEXT NOT NULL
+                );
+                """
+            )
+            writer.execute(
+                "INSERT INTO frame_text (frame_id, timestamp, text) VALUES (?, ?, ?)",
+                (str(uuid.uuid4()).upper(), 1_700_000_000, "before truncate"),
+            )
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            wal_path = Path(str(db_path) + "-wal")
+            shm_path = Path(str(db_path) + "-shm")
+            self.assertTrue(wal_path.exists())
+            self.assertEqual(wal_path.stat().st_size, 0)
+            self.assertTrue(shm_path.exists())
+
+            reader = _connect_readonly(db_path)
+            try:
+                after_id = str(uuid.uuid4()).upper()
+                writer.execute(
+                    "INSERT INTO frame_text (frame_id, timestamp, text) VALUES (?, ?, ?)",
+                    (after_id, 1_700_000_100, "after truncate"),
+                )
+                writer.commit()
+                rows = reader.execute(
+                    "SELECT frame_id FROM frame_text ORDER BY timestamp DESC"
+                ).fetchall()
+                self.assertEqual(rows[0]["frame_id"], after_id)
+            finally:
+                reader.close()
+        finally:
+            writer.close()
 
     def _reopen_and_add(self, text: str, captured_at: float) -> str:
         fixture = SyntheticStore.__new__(SyntheticStore)
