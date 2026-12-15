@@ -130,6 +130,34 @@ Installs over an Xcode-default-signed or missing app are not compared. Discovery
 
 The helper still calls `pkill`, replaces the app using `trash` and a copy, and attempts `open`. It does not wait for the asynchronous normal-quit flush, and a failed `open` only prints a warning. The pre-exit check and post-install smoke test above are required; a successful helper exit is insufficient. Script hardening is separate work, not an existing safeguard.
 
+## Local agent access
+
+`Scripts/justnow-mcp.py` is a stdio MCP server for an agent on the same Mac. It needs only `python3`.
+
+```json
+{
+  "mcpServers": {
+    "justnow": {
+      "command": "python3",
+      "args": ["/absolute/path/to/JustNow/Scripts/justnow-mcp.py"]
+    }
+  }
+}
+```
+
+Use a client you trust. `search_screen_history` and `read_capture_text` return recognized text as stored, which can include sensitive words that were on screen, and the client may send tool results to its model or keep them. The server does not redact text. Its exclusions are file-level: it never returns images, file paths, or database files.
+
+- `search_screen_history` searches recognized text, newest first, and returns at most 20 capture ids, times, display names, and snippets. Pass `since`, an ISO-8601 time with a zone, to search only captures at or after it. Punctuation between words is ignored, and a query of only punctuation, such as `->`, is matched as written.
+- `list_recent_captures` lists at most 50 stored captures as id, time, display name, file size, and the time range each was on screen.
+- `read_capture_text` returns the recognized text of one capture, up to 32,000 characters.
+- `get_app_status` reports recording on/off, Screen Recording permission, the exact capture status, and the app version. It reads `agent-status.json`, a no-content file JustNow writes in its storage directory when capture status changes. Recording is on while capture is active, starting, resuming, or restarting, and off when the JustNow process is not running. Values are unknown until a build that writes the file has run, and a `detail` sentence says so.
+
+The server opens `frames.sqlite` and `text_cache.sqlite` read-only with SQLite's normal locking, so a read cannot race the app's checkpoints. `JUSTNOW_STORAGE_DIRECTORY` points it at another store for tests.
+
+```bash
+python3 -m unittest discover -s Scripts/tests -v
+```
+
 ## Screen Recording and TCC recovery
 
 Keep both `/Applications/JustNow.app` and its signing identity stable to reduce permission churn. Never launch a raw unsigned test build as a substitute for real capture validation. Do not weaken or reset TCC, change identity, or delete history to make capture tests pass. The only exception is [seeding a disposable VM](#unattended-permissions-on-an-amp-mac-satellite); never run that script on a Mac that holds personal data.
