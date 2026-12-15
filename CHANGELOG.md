@@ -5,7 +5,7 @@ All notable changes to JustNow will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- A local MCP server (`Scripts/justnow-mcp`) lets an agent on the same Mac search recent recognized screen text, list capture metadata, read one capture's text, and check whether recording and Screen Recording permission are on. It does not export images or the history database. Recording and permission come from a no-content `agent-status.json` the app writes in its local store.
+- A local MCP server (`Scripts/justnow-mcp.py`) lets an agent on the same Mac search recent recognized screen text, list captures, read one capture's text, and check recording and Screen Recording permission. It does not return images or the history database.
 
 ## [1.5.10] - 2026-12-03
 

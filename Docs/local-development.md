@@ -132,37 +132,31 @@ The helper still calls `pkill`, replaces the app using `trash` and a copy, and a
 
 ## Local agent access
 
-`Scripts/justnow-mcp` is a stdio MCP server for an agent on the same Mac. Point a client at it with the checkout path. Use a client you trust: `search_screen_history` and `read_capture_text` return recognized text as stored, and that text can include sensitive words that were on screen. The client may send those tool results to its model or keep them. The server process speaks stdio on this Mac; that does not keep the rest of the client workflow on this Mac, and it does not redact recognized text.
+`Scripts/justnow-mcp.py` is a stdio MCP server for an agent on the same Mac. It needs only `python3`.
 
 ```json
 {
   "mcpServers": {
     "justnow": {
       "command": "python3",
-      "args": ["/absolute/path/to/JustNow/Scripts/justnow-mcp"]
+      "args": ["/absolute/path/to/JustNow/Scripts/justnow-mcp.py"]
     }
   }
 }
 ```
 
-The server exposes four tools:
+Use a client you trust. `search_screen_history` and `read_capture_text` return recognized text as stored, which can include sensitive words that were on screen, and the client may send tool results to its model or keep them. The server does not redact text. Its exclusions are file-level: it never returns images, file paths, or database files.
 
-- `search_screen_history` searches recognized text and returns capture ids, times, display names, and short snippets of that text.
-- `list_recent_captures` lists recent captures as metadata (id, time, display, file size).
-- `read_capture_text` reads the recognized text stored for one capture id.
-- `get_app_status` reports recording on/off and Screen Recording permission.
+- `search_screen_history` searches recognized text, newest first, and returns at most 20 capture ids, times, and snippets.
+- `list_recent_captures` lists at most 50 stored captures as id, time, and display name.
+- `read_capture_text` returns the recognized text of one capture, up to 32,000 characters.
+- `get_app_status` reports recording on/off and Screen Recording permission. It reads `agent-status.json`, a no-content file JustNow writes in its storage directory when capture status changes. Values are unknown until a build that writes the file has run, and recording is off when the JustNow process is not running.
 
-`get_app_status` reads `agent-status.json`, which JustNow writes when capture status changes. That file contains no screen text. Until a build that writes the snapshot is running, the tool reports recording and permission as unknown. If the JustNow process is not running, recording is reported off.
-
-The server opens `frames.sqlite` and `text_cache.sqlite` under `~/Library/Application Support/JustNow`. It refuses symlinks. Its exclusions are file-level: it does not export images, paths, database files, WAL/SHM sidecars, or credentials. A checkpointed database is opened immutable, so no WAL or SHM file is created. When a WAL file is already present, recent commits are read without checkpointing that WAL back into the database. `JUSTNOW_STORAGE_DIRECTORY` overrides the store location for tests; leave it unset for normal use. Recent frames that exist only in memory are searchable once their text has been indexed, and are marked not durable when the metadata row is absent.
-
-Run the server checks from the repository root:
+The server opens `frames.sqlite` and `text_cache.sqlite` read-only with SQLite's normal locking, so a read cannot race the app's checkpoints. `JUSTNOW_STORAGE_DIRECTORY` points it at another store for tests.
 
 ```bash
 python3 -m unittest discover -s Scripts/tests -v
 ```
-
-The status writer is an app type, so its XCTest (`AgentStatusPublisherTests`) runs with the Mac unit-test workflow in [this document](#build-and-test-without-replacing-the-app).
 
 ## Screen Recording and TCC recovery
 

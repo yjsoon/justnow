@@ -135,9 +135,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     /// denial (a mid-run revoke or a false denial), not for display loss.
     private var isRecoveringFromPermissionDenial = false
     private var lastCaptureStatus: CaptureStatus = .starting
-    private lazy var agentStatusPublisher = AgentStatusPublisher(
-        directory: PrivateStorageProtection.defaultStorageDirectory
-    )
     private let capturePolicyController = CapturePolicyController()
     private let captureStartController = CaptureStartController()
     private lazy var captureStopController = CaptureStopController(
@@ -1263,17 +1260,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         }
         statusItemController?.setCaptureStatus(status)
         refreshStatusItemCaptureState()
-        publishAgentStatus()
-    }
-
-    /// Hosted tests must not write a status file into the redirected store.
-    /// The publisher itself is covered with an injected temporary directory.
-    private func publishAgentStatus() {
-        guard !isRunningUnderXCTest else { return }
-        agentStatusPublisher.publish(
-            captureStatus: lastCaptureStatus,
-            hasScreenRecordingPermission: ScreenCaptureManager.hasScreenRecordingPermission()
-        )
+        if !isRunningUnderXCTest {
+            AgentStatusFile.publish(
+                status,
+                hasScreenRecordingPermission: ScreenCaptureManager.hasScreenRecordingPermission(),
+                in: PrivateStorageProtection.defaultStorageDirectory
+            )
+        }
     }
 
     private func refreshStatusItemCaptureState() {
