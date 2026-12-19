@@ -450,6 +450,7 @@ private struct DisplayChip: View {
                 + (showsCycleShortcut ? " (Tab)" : "")
         )
         .accessibilityLabel(display.isConnected ? "Switch to \(display.name)" : "Switch to \(display.name) (historical)")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private var foregroundStyle: Color {
