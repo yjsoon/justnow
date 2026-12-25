@@ -30,10 +30,13 @@ nonisolated enum CapturePixels {
               lhsBytes != rhsBytes else {
             return false
         }
-        for row in 0..<height
-        where memcmp(lhsBytes + row * lhs.bytesPerRow, rhsBytes + row * rhs.bytesPerRow, rowBytes) != 0 {
-            return false
+        // `CFDataGetBytePtr` does not keep the copied provider data alive.
+        return withExtendedLifetime((lhsData, rhsData)) {
+            for row in 0..<height
+            where memcmp(lhsBytes + row * lhs.bytesPerRow, rhsBytes + row * rhs.bytesPerRow, rowBytes) != 0 {
+                return false
+            }
+            return true
         }
-        return true
     }
 }
