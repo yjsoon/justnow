@@ -44,6 +44,12 @@ struct FramePresentationOrder {
         presented = max(presented, sequence)
         presentedIsPreview = true
     }
+
+    /// This load already drew a fallback or preview, so a later preview
+    /// failure must keep those pixels.
+    func hasPresented(_ sequence: Int) -> Bool {
+        presented >= sequence
+    }
 }
 
 struct FramePreviewView: View {
@@ -229,7 +235,7 @@ struct FramePreviewView: View {
                         present(source, for: frame, sequence: sequence, isPreview: false)
                     }
                     if loadedFrameID == frame.id { fullImage = source }
-                } else {
+                } else if !presentationOrder.hasPresented(sequence) {
                     presentationOrder.markFailed(sequence)
                     image = nil
                     fullImage = nil
