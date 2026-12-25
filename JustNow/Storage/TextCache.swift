@@ -388,7 +388,13 @@ actor TextCache {
         let originalTokens = query
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
-        let literalTokens = originalTokens.filter { !$0.allSatisfy(\.isASCII) }
+        // A repeated token adds nothing to the AND but would build another
+        // prefilter (512 KB mask table) for the statement. Compare bytes, not
+        // String equality, so canonically equivalent spellings stay separate.
+        var seenLiteralTokens = Set<[UInt8]>()
+        let literalTokens = originalTokens.filter {
+            !$0.allSatisfy(\.isASCII) && seenLiteralTokens.insert(Array($0.utf8)).inserted
+        }
         let asciiMatchQuery = ftsQuery(from: originalTokens.filter { $0.allSatisfy(\.isASCII) }.joined(separator: " "))
 
         try reconnectIfNeeded()
