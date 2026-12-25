@@ -487,9 +487,11 @@ final class OverlayTimelineTests: XCTestCase {
         var order = FramePresentationOrder()
         let first = order.nextRequest()
         order.markPresented(first, isPreview: false)
+        XCTAssertTrue(order.accepts(first, isPreview: true), "A preview may replace its own fallback")
+        XCTAssertTrue(order.hasPresented(first), "A failed preview must keep the fallback it already drew")
         let second = order.nextRequest()
         let third = order.nextRequest()
-        XCTAssertTrue(order.accepts(first, isPreview: true), "A preview may replace its own fallback")
+        XCTAssertFalse(order.hasPresented(third))
 
         // The third frame fails while the second is still rendering.
         order.markFailed(third)
