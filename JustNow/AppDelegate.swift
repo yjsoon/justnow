@@ -1410,13 +1410,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         let alert = NSAlert()
         alert.messageText = "Allow Screen Recording"
         alert.informativeText = """
-        JustNow needs Screen Recording permission to keep a history of your screen. The history stays on this Mac.
-        \(offersRelaunch ? "\nAlready turned on JustNow? Click Relaunch JustNow. The permission works only after JustNow opens again.\n" : "")
-        1. Click Open System Settings.
-        2. In Privacy & Security → Screen & System Audio Recording, click + below the list, select JustNow (usually in Applications), then click Add. If JustNow is already in the list, turn it on instead.
-        3. When macOS asks, click Quit & Reopen. If it does not ask, open JustNow again and click Relaunch JustNow.
-
-        Already turned on but still not recording? Select JustNow in that list, click − to remove it, then add it again.
+        JustNow needs Screen Recording to keep a history of your screen. The history stays on this Mac.
+        \(offersRelaunch ? "\nAlready turned on JustNow? Click Relaunch JustNow.\n" : "")
+        In System Settings → Screen & System Audio Recording, click + and add JustNow, or turn it on if it's already listed. When macOS asks, click Quit & Reopen.
         """
         alert.alertStyle = .warning
         let relaunchButton = offersRelaunch ? alert.addButton(withTitle: "Relaunch JustNow") : nil
