@@ -6,6 +6,7 @@ All notable changes to JustNow will be documented in this file.
 
 ### Added
 - Add Watch, which alerts your phone when this Mac asks for approval. Choose Rewind, Watch or Both the first time JustNow opens, or under Mode in Settings > General. Watch on its own keeps no screen history, and the menu bar icon shows which of the two is running. Alerts go through a private ntfy topic that JustNow generates and shows in Settings > Watch. If you already use JustNow, it keeps rewinding as before.
+- Answer approval prompts from your phone. In Settings > Watch, turn on the kinds of prompt you want buttons for, such as privacy requests, and a tap on the alert presses that button on your Mac. It is off until you turn a kind on, JustNow never types a password, and each press is saved with a picture on your Mac. Answers travel through ntfy, or straight to your Mac over Tailscale if you choose the local endpoint. You can also turn off the picture in alerts.
 
 ## [1.5.11] - 2026-12-25
 

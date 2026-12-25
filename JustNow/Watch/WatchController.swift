@@ -4,13 +4,20 @@
 //
 
 import Foundation
+import os
 
 /// Starts and stops Watch from its settings. Watch runs only when the mode
 /// includes it (`watchEnabled`), beside the rewind capture loop and without
 /// sharing any state with it.
 final class WatchController {
+    private static let endpointRetryInterval: Duration = .seconds(10)
+
     private var tasks: [Task<Void, Never>] = []
-    private var endpoint: WatchEndpoint?
+    private var endpointSettings: WatchSettings.Endpoint?
+    /// The engine asks from its own actor whether the endpoint is up.
+    private let endpoint = OSAllocatedUnfairLock<WatchEndpoint?>(initialState: nil)
+    private var endpointProblem: String?
+    private var diagnostics: any DiagnosticsLogSink = DiagnosticsLog.shared
 
     static func startIfEnabled(
         settings: WatchSettings = .load(),
@@ -23,11 +30,23 @@ final class WatchController {
         return controller
     }
 
+    /// Nil when the endpoint is turned off.
+    var endpointStatus: WatchEndpointStatus? {
+        guard let endpointSettings else { return nil }
+        if endpoint.withLock({ $0?.isListening ?? false }), let address = endpointSettings.binding.address() {
+            return .listening(address: address, port: endpointSettings.port)
+        }
+        return .notListening(reason: endpointProblem ?? "Starting")
+    }
+
     func stop() {
         tasks.forEach { $0.cancel() }
         tasks = []
-        endpoint?.stop()
-        endpoint = nil
+        endpointSettings = nil
+        endpoint.withLock { endpoint in
+            endpoint?.stop()
+            endpoint = nil
+        }
     }
 
     private func start(
@@ -35,6 +54,7 @@ final class WatchController {
         diagnostics: any DiagnosticsLogSink,
         onStatusChange: @escaping @MainActor @Sendable (WatchStatus) -> Void
     ) {
+        self.diagnostics = diagnostics
         let log: @Sendable (String) -> Void = { message in
             Task { @MainActor in diagnostics.log("Watch", message) }
         }
@@ -42,12 +62,11 @@ final class WatchController {
         if let topic = settings.ntfyTopic {
             channels.append(NtfyAlertChannel(server: settings.ntfyServer, topic: topic))
         }
-        let endpoint = settings.endpoint.flatMap { makeEndpoint($0, diagnostics: diagnostics) }
         let engine = WatchEngine(
             settings: settings,
             channels: channels,
             auditLog: .live,
-            endpointIsListening: { endpoint?.isListening ?? false },
+            endpointIsListening: { [endpoint] in endpoint.withLock { $0?.isListening ?? false } },
             onStatusChange: { status in
                 Task { @MainActor in onStatusChange(status) }
             },
@@ -55,14 +74,23 @@ final class WatchController {
         )
 
         var responsePath = "none"
-        if let endpoint, let endpointSettings = settings.endpoint {
-            endpoint.start(
-                handler: { command in await engine.press(command, source: "endpoint") },
-                onFailure: { log("Endpoint is not listening: \($0)") }
-            )
-            self.endpoint = endpoint
+        if let endpointSettings = settings.endpoint {
+            self.endpointSettings = endpointSettings
+            let handler: WatchEndpoint.Handler = { command in await engine.press(command, source: "endpoint") }
+            openEndpoint(endpointSettings, handler: handler)
+            // Tailscale can connect later, and a port can free up or a network
+            // change can drop the listener, so keep trying while it is down.
+            tasks.append(Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: Self.endpointRetryInterval)
+                    guard !Task.isCancelled, let self else { return }
+                    if !self.endpoint.withLock({ $0?.isListening ?? false }) {
+                        self.openEndpoint(endpointSettings, handler: handler)
+                    }
+                }
+            })
             responsePath = "endpoint(\(endpointSettings.binding.rawValue):\(endpointSettings.port))"
-        } else if settings.endpoint == nil, let replyTopic = settings.ntfyReplyTopic {
+        } else if let replyTopic = settings.ntfyReplyTopic {
             let listener = NtfyReplyListener(server: settings.ntfyServer, topic: replyTopic)
             tasks.append(Task.detached(priority: .utility) {
                 await listener.run { command in
@@ -78,20 +106,59 @@ final class WatchController {
         )
     }
 
-    private func makeEndpoint(
-        _ settings: WatchSettings.Endpoint,
-        diagnostics: any DiagnosticsLogSink
-    ) -> WatchEndpoint? {
-        // Fail closed: with the chosen interface down there is no endpoint, not a wider one.
+    /// Replaces the listener. Fails closed: with the chosen interface down
+    /// there is no endpoint, not a wider one.
+    private func openEndpoint(_ settings: WatchSettings.Endpoint, handler: @escaping WatchEndpoint.Handler) {
+        endpoint.withLock { endpoint in
+            endpoint?.stop()
+            endpoint = nil
+        }
         guard let address = settings.binding.address() else {
-            diagnostics.log("Watch", "Endpoint not started: no \(settings.binding.rawValue) address")
-            return nil
+            noteEndpointProblem(
+                settings.binding == .tailscale ? "Waiting for Tailscale on this Mac" : "No local address",
+                detail: "no \(settings.binding.rawValue) address"
+            )
+            return
         }
         do {
-            return try WatchEndpoint(address: address, port: settings.port, token: settings.token)
+            let opened = try WatchEndpoint(address: address, port: settings.port, token: settings.token)
+            opened.start(handler: handler) { [weak self] failure in
+                Task { @MainActor [weak self] in
+                    self?.noteEndpointProblem("Port \(settings.port) is not available", detail: failure)
+                }
+            } onListening: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.endpointProblem != nil else { return }
+                    self.endpointProblem = nil
+                    self.diagnostics.log("Watch", "Endpoint is listening again")
+                }
+            }
+            endpoint.withLock { $0 = opened }
         } catch {
-            diagnostics.log("Watch", "Endpoint not started: \(DiagnosticsLogFormat.describe(error))")
-            return nil
+            noteEndpointProblem(
+                "Port \(settings.port) is not available",
+                detail: DiagnosticsLogFormat.describe(error)
+            )
+        }
+    }
+
+    /// Logs a problem once, however often the retry meets it again.
+    private func noteEndpointProblem(_ problem: String, detail: String) {
+        guard problem != endpointProblem else { return }
+        endpointProblem = problem
+        diagnostics.log("Watch", "Endpoint is not listening: \(detail)")
+    }
+}
+
+/// What Settings shows about the local endpoint.
+nonisolated enum WatchEndpointStatus: Equatable, Sendable {
+    case listening(address: String, port: UInt16)
+    case notListening(reason: String)
+
+    var displayText: String {
+        switch self {
+        case .listening(let address, let port): "Listening on \(address):\(port)"
+        case .notListening(let reason): reason
         }
     }
 }

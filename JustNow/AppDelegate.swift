@@ -57,6 +57,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     private var statusItemController: StatusItemController!
     private var watchController: WatchController?
     private var watchStartTask: Task<Void, Never>?
+    /// What the running Watch was started with, to notice a change in Settings.
+    private var appliedWatchSettings: WatchSettings?
+    private var watchRestartTask: Task<Void, Never>?
     /// Nil until a new install has picked a mode; nothing runs before that.
     private var launchMode: AppMode?
     private let modeChooser = ModeChooserWindowController()
@@ -222,6 +225,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     private func start(_ mode: AppMode) {
         launchMode = mode
         settingsContext.launchMode = mode
+        settingsContext.watchEndpointStatus = { [weak self] in self?.watchController?.endpointStatus }
         DiagnosticsLog.shared.log("App", "Mode: \(mode.rawValue)")
         setupStatusItem(mode: mode)
         setupObservers()
@@ -237,9 +241,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         }
     }
 
+    /// Watch's settings as this launch runs them: the mode decides whether
+    /// Watch is on, and a change to it waits for a relaunch.
+    private func currentWatchSettings() -> WatchSettings {
+        var settings = WatchSettings.load()
+        settings.isEnabled = true
+        return settings
+    }
+
+    /// Settings apply as they change. Restarting forgets which prompts were
+    /// already reported, so a prompt on screen at that moment alerts again.
+    private func restartWatchIfSettingsChanged() {
+        guard let launchMode, launchMode.watchesPrompts,
+              let appliedWatchSettings, currentWatchSettings() != appliedWatchSettings else { return }
+        watchRestartTask?.cancel()
+        // Wait out typing in a text field, so each keystroke is not a restart.
+        watchRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled,
+                  self.currentWatchSettings() != self.appliedWatchSettings else { return }
+            DiagnosticsLog.shared.log("Watch", "Settings changed; restarting")
+            self.watchStartTask?.cancel()
+            self.watchController?.stop()
+            self.watchController = nil
+            self.startWatch(rewindIsRunning: launchMode.keepsHistory)
+        }
+    }
+
     private func startWatch(rewindIsRunning: Bool) {
         WatchSettings.ensureNtfyTopics()
-        let settings = WatchSettings.load()
+        let settings = currentWatchSettings()
+        appliedWatchSettings = settings
         statusItemController.setWatchStatus(.current)
         watchStartTask = Task { @MainActor [weak self] in
             await WatchPermissions.requestIfNeeded(
@@ -261,6 +293,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        watchRestartTask?.cancel()
         watchStartTask?.cancel()
         watchController?.stop()
         memoryPressureMonitor?.cancelWithoutWaiting()
@@ -701,6 +734,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 self.updateCapturePolicy()
                 await self.updateRetentionPolicyIfNeeded()
                 self.statusItemController?.setVisible(self.showMenuBarIcon)
+                self.restartWatchIfSettingsChanged()
             }
         }
 

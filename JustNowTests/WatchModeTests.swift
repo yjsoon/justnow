@@ -217,6 +217,47 @@ final class WatchModeTests: XCTestCase {
         XCTAssertEqual(settings.processNames, ["SecurityAgent", "MyAgent"])
     }
 
+    func testTurningTheEndpointOnInSettingsGivesItATokenThatIsKept() throws {
+        let defaults = try makeWatchDefaults()
+        defaults.set(true, forKey: WatchSettings.Key.endpointEnabled)
+
+        WatchSettings.ensureEndpointToken(in: defaults)
+        let token = try XCTUnwrap(WatchSettings.load(from: defaults).endpoint?.token)
+        // 256 random bits: the token is all that stands between the port and a press.
+        XCTAssertNotNil(token.wholeMatch(of: /[0-9a-f]{64}/))
+
+        // Alerts already on the phone carry the token, so it must not change.
+        WatchSettings.ensureEndpointToken(in: defaults)
+        XCTAssertEqual(WatchSettings.load(from: defaults).endpoint?.token, token)
+    }
+
+    func testAddressWithoutASchemeIsNotUsedForAlertButtons() throws {
+        let defaults = try makeWatchDefaults()
+        defaults.set(true, forKey: WatchSettings.Key.endpointEnabled)
+        defaults.set("token", forKey: WatchSettings.Key.endpointToken)
+        defaults.set(5000, forKey: WatchSettings.Key.endpointPort)
+
+        // URL(string:) accepts this and reads "my-mac" as the scheme.
+        defaults.set("my-mac:5000", forKey: WatchSettings.Key.endpointPublicURL)
+        XCTAssertEqual(
+            WatchSettings.load(from: defaults).endpoint?.buttonURL,
+            URL(string: "http://127.0.0.1:5000")
+        )
+
+        defaults.set("  https://my-mac.example.ts.net/watch \n", forKey: WatchSettings.Key.endpointPublicURL)
+        XCTAssertEqual(
+            WatchSettings.load(from: defaults).endpoint?.buttonURL,
+            URL(string: "https://my-mac.example.ts.net/watch")
+        )
+    }
+
+    func testEveryWatchedProcessHasANameForSettings() {
+        for processName in ApprovalWindowScanner.defaultProcessNames {
+            XCTAssertNotEqual(ApprovalWindowScanner.promptKind(ofProcess: processName).title, processName)
+        }
+        XCTAssertEqual(ApprovalWindowScanner.promptKind(ofProcess: "MyAgent").title, "MyAgent")
+    }
+
     func testEndpointButtonURLIsTheSameWithOrWithoutATrailingSlash() throws {
         let command = WatchPressCommand(promptID: "ab12", buttonIndex: 1)
         for base in ["http://mac.example.ts.net:47813", "http://mac.example.ts.net:47813/"] {

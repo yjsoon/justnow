@@ -5,10 +5,10 @@
 
 import Foundation
 
-/// Watch's configuration, read once when Watch starts. `watchEnabled` follows
-/// the mode chosen in Settings and the ntfy topics are generated; the rest has
-/// no Settings UI yet: set it with `defaults write sg.tk.JustNow <key> <value>`
-/// and relaunch.
+/// Watch's configuration. `watchEnabled` follows the mode chosen in Settings
+/// and applies on relaunch; Watch restarts itself when anything else here
+/// changes. The watched process list and the ntfy server have no Settings UI:
+/// set them with `defaults write sg.tk.JustNow <key> <value>`.
 nonisolated struct WatchSettings: Equatable, Sendable {
     enum Key {
         static let isEnabled = "watchEnabled"
@@ -29,8 +29,16 @@ nonisolated struct WatchSettings: Equatable, Sendable {
         var binding: WatchEndpointBinding
         var port: UInt16
         var token: String
-        /// How the phone reaches the endpoint, such as a Tailscale MagicDNS name.
-        var publicURL: URL
+        /// How the phone reaches the endpoint, such as a Tailscale MagicDNS
+        /// name. Nil when the user set none.
+        var publicURL: URL?
+
+        /// Where alert buttons point. Without a set address that is wherever
+        /// the endpoint listens right now, which for Tailscale is known only
+        /// once Tailscale is connected.
+        var buttonURL: URL {
+            publicURL ?? WatchSettings.defaultPublicURL(binding: binding, port: port)
+        }
     }
 
     static let defaultNtfyServer = URL(string: "https://ntfy.sh")!
@@ -56,7 +64,7 @@ nonisolated struct WatchSettings: Equatable, Sendable {
     /// there is no route, rather than a quiet fall back to the reply topic.
     func responseRoute(endpointIsListening: Bool) -> WatchResponseRoute? {
         if let endpoint {
-            return endpointIsListening ? .endpoint(publicURL: endpoint.publicURL, token: endpoint.token) : nil
+            return endpointIsListening ? .endpoint(publicURL: endpoint.buttonURL, token: endpoint.token) : nil
         }
         return ntfyReplyTopic.map { .ntfyReply(server: ntfyServer, topic: $0) }
     }
@@ -82,15 +90,40 @@ nonisolated struct WatchSettings: Equatable, Sendable {
            let token = nonEmpty(defaults.string(forKey: Key.endpointToken)) {
             let storedPort = defaults.integer(forKey: Key.endpointPort)
             let port = UInt16(exactly: storedPort).flatMap { $0 == 0 ? nil : $0 } ?? defaultEndpointPort
+            let binding = defaults.string(forKey: Key.endpointBinding)
+                .flatMap(WatchEndpointBinding.init(rawValue:)) ?? .localhost
             settings.endpoint = Endpoint(
-                binding: defaults.string(forKey: Key.endpointBinding).flatMap(WatchEndpointBinding.init(rawValue:)) ?? .localhost,
+                binding: binding,
                 port: port,
                 token: token,
-                publicURL: defaults.string(forKey: Key.endpointPublicURL).flatMap(URL.init(string:))
-                    ?? URL(string: "http://127.0.0.1:\(port)")!
+                publicURL: publicURL(from: defaults.string(forKey: Key.endpointPublicURL))
             )
         }
         return settings
+    }
+
+    /// The address the endpoint listens on. A phone on the same tailnet
+    /// reaches a Tailscale address; the loopback address only works through
+    /// the user's own tunnel.
+    static func defaultPublicURL(binding: WatchEndpointBinding, port: UInt16) -> URL {
+        URL(string: "http://\(binding.address() ?? "127.0.0.1"):\(port)")!
+    }
+
+    /// The address alert buttons call, if the text is one a phone can use.
+    static func publicURL(from text: String?) -> URL? {
+        guard let text = nonEmpty(text?.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host() != nil
+        else { return nil }
+        return url
+    }
+
+    /// The endpoint stays off without a token, so turning it on makes one.
+    static func ensureEndpointToken(in defaults: UserDefaults = .standard) {
+        if nonEmpty(defaults.string(forKey: Key.endpointToken)) == nil {
+            defaults.set(randomHex(words: 4), forKey: Key.endpointToken)
+        }
     }
 
     /// Gives Watch its default alert setup: one generated ntfy topic for alerts
@@ -104,9 +137,16 @@ nonisolated struct WatchSettings: Equatable, Sendable {
     /// A ntfy topic is readable by anyone who knows its name, so the name is
     /// 128 random bits.
     static func generatedNtfyTopic() -> String {
+        "justnow-" + randomHex(words: 2)
+    }
+
+    /// `words` times 64 random bits, as hexadecimal.
+    private static func randomHex(words: Int) -> String {
         var generator = SystemRandomNumberGenerator()
-        let bits = (0..<2).map { _ in String(UInt64.random(in: .min ... .max, using: &generator), radix: 16) }
-        return "justnow-" + bits.map { String(repeating: "0", count: 16 - $0.count) + $0 }.joined()
+        return (0..<words).map { _ in
+            let hex = String(UInt64.random(in: .min ... .max, using: &generator), radix: 16)
+            return String(repeating: "0", count: 16 - hex.count) + hex
+        }.joined()
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

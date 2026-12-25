@@ -42,7 +42,19 @@ struct SettingsView: View {
     @AppStorage(AppStorageKey.rewindEnabled) private var rewindEnabled: Bool = true
     @AppStorage(WatchSettings.Key.isEnabled) private var watchEnabled: Bool = false
     @State private var showHideIconInfoAlert: Bool = false
+    @AppStorage(WatchSettings.Key.includesScreenshot) private var watchIncludesScreenshot: Bool = true
+    @AppStorage(WatchSettings.Key.endpointEnabled) private var watchEndpointEnabled: Bool = false
+    @AppStorage(WatchSettings.Key.endpointBinding)
+    private var watchEndpointBinding: String = WatchEndpointBinding.localhost.rawValue
+    @AppStorage(WatchSettings.Key.endpointPort)
+    private var watchEndpointPort: Int = Int(WatchSettings.defaultEndpointPort)
+    @AppStorage(WatchSettings.Key.endpointPublicURL) private var watchEndpointPublicURL: String = ""
     @State private var watchStatus: WatchStatus = .current
+    @State private var watchHasScreenRecording = CGPreflightScreenCaptureAccess()
+    @State private var watchEndpointStatus: WatchEndpointStatus?
+    /// Bumped when the allowlist changes, which is stored as an array and so
+    /// has no `@AppStorage` to redraw its switches.
+    @State private var watchAllowlistRevision = 0
 
     var context: SettingsContext = SettingsContext()
 
@@ -86,8 +98,9 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             context.refreshLaunchAtLoginState()
-            // Returning from System Settings is when Accessibility changes.
+            // Returning from System Settings is when permissions change.
             watchStatus = .current
+            watchHasScreenRecording = CGPreflightScreenCaptureAccess()
         }
         .task {
             await refreshSettingsLoop()
@@ -231,6 +244,66 @@ struct SettingsView: View {
         Form {
             Section("Phone alerts") {
                 WatchPhoneSetupRows()
+
+                Toggle("Include a picture of the prompt", isOn: $watchIncludesScreenshot)
+            }
+
+            Section("Answer from your phone") {
+                ForEach(WatchSettings.load().processNames, id: \.self) { processName in
+                    let kind = ApprovalWindowScanner.promptKind(ofProcess: processName)
+                    Toggle(isOn: watchRemotePressBinding(for: processName)) {
+                        Text(kind.title)
+                        if let detail = kind.detail {
+                            Text(detail)
+                        }
+                    }
+                }
+
+                Text("Alerts for the kinds you turn on get buttons, and a tap presses that button on this Mac. JustNow saves each press with a picture in its storage on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("How answers reach this Mac") {
+                Picker("Send answers through", selection: watchEndpointEnabledBinding) {
+                    Text("ntfy").tag(false)
+                    Text("Local endpoint").tag(true)
+                }
+
+                if watchEndpointEnabled {
+                    Picker("Listen on", selection: $watchEndpointBinding) {
+                        Text("This Mac only").tag(WatchEndpointBinding.localhost.rawValue)
+                        Text("Tailscale").tag(WatchEndpointBinding.tailscale.rawValue)
+                    }
+
+                    TextField("Port", value: watchEndpointPortBinding, format: .number.grouping(.never))
+
+                    TextField(
+                        "Address your phone uses",
+                        text: $watchEndpointPublicURL,
+                        prompt: Text(watchDefaultEndpointAddress)
+                    )
+
+                    if let watchEndpointStatus {
+                        LabeledContent("Status") {
+                            Text(watchEndpointStatus.displayText)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Text(watchAnswerRouteNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .task(id: watchEndpointEnabled) {
+                // The listener opens, fails and recovers on its own schedule.
+                while !Task.isCancelled {
+                    watchEndpointStatus = context.watchEndpointStatus()
+                    try? await Task.sleep(for: .seconds(1))
+                }
             }
 
             Section("Permissions") {
@@ -255,12 +328,97 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if watchIncludesScreenshot {
+                    LabeledContent("Screen Recording") {
+                        HStack(spacing: 8) {
+                            Text(watchHasScreenRecording ? "Allowed" : "Not allowed")
+                                .foregroundStyle(.secondary)
+                            if !watchHasScreenRecording {
+                                Button("Open System Settings") {
+                                    ScreenRecordingSettingsGuide.shared.show(launchingFrom: nil)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("Used for the picture in an alert. Without it, alerts arrive with text only.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .formStyle(.grouped)
         .tabItem {
             Text("Watch")
         }
+    }
+
+    private func watchRemotePressBinding(for processName: String) -> Binding<Bool> {
+        let key = WatchSettings.Key.remotePressProcessNames
+        return Binding(
+            get: {
+                _ = watchAllowlistRevision
+                return (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(processName)
+            },
+            set: { isAllowed in
+                var names = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+                if isAllowed {
+                    names.insert(processName)
+                } else {
+                    names.remove(processName)
+                }
+                UserDefaults.standard.set(names.sorted(), forKey: key)
+                watchAllowlistRevision += 1
+            }
+        )
+    }
+
+    private var watchEndpointEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { watchEndpointEnabled },
+            set: { isEnabled in
+                if isEnabled {
+                    WatchSettings.ensureEndpointToken()
+                }
+                watchEndpointEnabled = isEnabled
+            }
+        )
+    }
+
+    /// Keeps a port that cannot be listened on from being saved.
+    private var watchEndpointPortBinding: Binding<Int> {
+        Binding(
+            get: { watchEndpointPort },
+            set: { port in
+                if (1...Int(UInt16.max)).contains(port) {
+                    watchEndpointPort = port
+                }
+            }
+        )
+    }
+
+    /// What alert buttons call when the address field is left empty.
+    private var watchDefaultEndpointAddress: String {
+        let binding = WatchEndpointBinding(rawValue: watchEndpointBinding) ?? .localhost
+        return WatchSettings.defaultPublicURL(binding: binding, port: UInt16(clamping: watchEndpointPort))
+            .absoluteString
+    }
+
+    private var watchAnswerRouteNote: String {
+        guard watchEndpointEnabled else {
+            return "Taps pass through \(watchNtfyServerName) on a second private topic, and nothing on this Mac is reachable from outside. Anyone who learns your alert topic could answer as well as read."
+        }
+        if !watchEndpointPublicURL.isEmpty, WatchSettings.publicURL(from: watchEndpointPublicURL) == nil {
+            return "Enter the address in full, starting with http:// or https://. Until then alerts use \(watchDefaultEndpointAddress)."
+        }
+        return "Taps go straight to this Mac and not through \(watchNtfyServerName), so your phone has to reach the address above. While the endpoint is not listening, alerts arrive without buttons."
+    }
+
+    private var watchNtfyServerName: String {
+        let server = WatchSettings.load().ntfyServer
+        return server.host() ?? server.absoluteString
     }
 
     /// Watch is the one feature that sends screen content off this Mac, so
@@ -270,8 +428,8 @@ struct SettingsView: View {
         guard savedMode.watchesPrompts else {
             return "\(history) JustNow only goes online for updates."
         }
-        let server = WatchSettings.load().ntfyServer
-        let watch = "Watch sends the text and a picture of each approval prompt to your phone through \(server.host() ?? server.absoluteString)."
+        let content = watchIncludesScreenshot ? "the text and a picture" : "the text"
+        let watch = "Watch sends \(content) of each approval prompt to your phone through \(watchNtfyServerName)."
         return savedMode.keepsHistory
             ? "\(history) \(watch) Otherwise JustNow only goes online for updates."
             : "\(watch) Otherwise JustNow only goes online for updates."

@@ -127,12 +127,18 @@ nonisolated final class WatchEndpoint: @unchecked Sendable {
         self.token = token
     }
 
-    /// `onFailure` receives a description when the listener cannot bind or stops.
-    func start(handler: @escaping Handler, onFailure: @escaping @Sendable (String) -> Void) {
+    /// `onFailure` receives a description when the listener cannot bind or
+    /// stops; `onListening` runs once it is accepting connections.
+    func start(
+        handler: @escaping Handler,
+        onFailure: @escaping @Sendable (String) -> Void,
+        onListening: @escaping @Sendable () -> Void = {}
+    ) {
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
                 self?.listening = true
+                onListening()
             case .waiting(let error), .failed(let error):
                 self?.listening = false
                 onFailure(DiagnosticsLogFormat.describe(error))

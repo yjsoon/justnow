@@ -20,6 +20,27 @@ nonisolated enum ApprovalWindowScanner {
         "coreautha",                // Touch ID and password sheets.
     ]
 
+    /// What Settings calls the prompts a process puts up, and what answering
+    /// them remotely can do. A process added by hand goes by its own name.
+    static func promptKind(ofProcess name: String) -> (title: String, detail: String?) {
+        switch name {
+        case "UserNotificationCenter":
+            ("Privacy requests", "Camera, microphone, contacts, automation and similar.")
+        case "SecurityAgent":
+            ("Password requests", "Refusing only. JustNow never types a password.")
+        case "CoreServicesUIAgent":
+            ("Warnings about opening apps", "Downloaded or unidentified apps.")
+        case "universalAccessAuthWarn":
+            ("Screen Recording and Accessibility requests", "Deny only. Allowing happens in System Settings.")
+        case "CoreLocationAgent":
+            ("Location requests", nil)
+        case "coreautha":
+            ("Touch ID requests", nil)
+        default:
+            (name, nil)
+        }
+    }
+
     /// Smaller windows are helper surfaces, not dialogs.
     static let minimumSize = CGSize(width: 150, height: 80)
 
