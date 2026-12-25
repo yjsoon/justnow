@@ -129,6 +129,13 @@ actor TextCache {
 
     #if DEBUG
     private var queryProgressHookForTesting: (@Sendable () -> Void)?
+    private var beforeSearchSnapshotHookForTesting: (() -> Void)?
+
+    /// Runs once, after the search's data_version check and before its
+    /// read snapshot, so a test can commit from another connection there.
+    func setBeforeSearchSnapshotHookForTesting(_ hook: (@Sendable () -> Void)?) {
+        beforeSearchSnapshotHookForTesting = hook
+    }
     private var substringSearchCount = 0
     private var ftsRowIDMissCount = 0
     private var prefixIndexSearchCount = 0
@@ -1629,6 +1636,12 @@ actor TextCache {
     ) throws -> Set<UUID> {
         // One read transaction, so the index state, the MATCH, the rowid
         // lookups and the filters all see the same snapshot.
+        #if DEBUG
+        if let hook = beforeSearchSnapshotHookForTesting {
+            beforeSearchSnapshotHookForTesting = nil
+            hook()
+        }
+        #endif
         try execute("BEGIN;")
         defer {
             if (try? execute("COMMIT;")) == nil { _ = try? execute("ROLLBACK;") }
@@ -1680,7 +1693,10 @@ actor TextCache {
             // MATCH, so a build that voids and empties the index cannot run
             // in between. An index voided by an outside write is rebuilt at
             // the next launch; searches never write.
-            let usesPrefixIndex = prefixIndexValidated && (try? readPrefixIndexState())??.complete == true
+            // A commit from another connection after the launch-time check
+            // (mapIsCurrent false) may have renumbered rows under the index.
+            let usesPrefixIndex = mapIsCurrent && prefixIndexValidated
+                && (try? readPrefixIndexState())??.complete == true
             #if DEBUG
             if usesPrefixIndex { prefixIndexSearchCount += 1 }
             #endif

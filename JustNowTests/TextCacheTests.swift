@@ -449,36 +449,84 @@ final class TextCacheTests: XCTestCase {
     }
 
     /// One connection removes the index while another still expects it; the
-    /// second must keep writing, pruning and clearing.
+    /// second's next write, prune or Clear, run as its first operation after
+    /// the removal, must still succeed.
     func testIndexRemovedByAnotherConnectionNeverBlocksData() async throws {
         let cache = TextCache(directory: directory, usesPrefixIndex: true)
         let kept = UUID()
         let stale = UUID()
         await cache.setText("kappa", for: kept)
         await cache.setText("kilo", for: stale)
-        let ready = await cache.waitForPrefixIndexForTesting()
-        XCTAssertTrue(ready)
 
-        let other = TextCache(directory: directory, usesPrefixIndex: false)
-        var remaining = -1
-        for _ in 0..<100 {
-            remaining = try prefixSchemaObjectCount()
-            if remaining == 0 { break }
-            try await Task.sleep(for: .milliseconds(20))
+        func removeIndexFromAnotherConnection() async throws {
+            await cache.setPrefixIndexEnabled(false)
+            await cache.setPrefixIndexEnabled(true)
+            let ready = await cache.waitForPrefixIndexForTesting()
+            XCTAssertTrue(ready)
+            let other = TextCache(directory: directory, usesPrefixIndex: false)
+            var remaining = -1
+            for _ in 0..<100 {
+                remaining = try prefixSchemaObjectCount()
+                if remaining == 0 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(remaining, 0)
+            _ = await other.count
         }
-        XCTAssertEqual(remaining, 0)
-        _ = await other.count
 
+        try await removeIndexFromAnotherConnection()
         let added = UUID()
         await cache.setText("kappa", for: added)
         let written = try await cache.searchFrameIDs(matching: "ka")
         XCTAssertEqual(written, [kept, added], "OCR write")
+
+        try await removeIndexFromAnotherConnection()
         await cache.prune(keepingFrameIDs: [kept, added])
         let pruned = try await cache.searchFrameIDs(matching: "k")
         XCTAssertEqual(pruned, [kept, added], "prune")
+
+        try await removeIndexFromAnotherConnection()
         try await cache.clear()
         let cleared = await cache.count
         XCTAssertEqual(cleared, 0, "Clear")
+    }
+
+    /// Another connection can run an older version's FTS repair after a
+    /// search's data_version check but before its snapshot; that search must
+    /// not resolve index hits through the renumbered rows.
+    func testRepairBetweenVersionCheckAndSnapshotDoesNotUseIndex() async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
+        var expected: [String: UUID] = [:]
+        var ids: [UUID] = []
+        for word in ["alpha", "bravo", "charlie", "delta", "echo"] {
+            let id = UUID()
+            ids.append(id)
+            await cache.setText(word, for: id)
+            expected[word] = id
+        }
+        await cache.setText("alpha", for: ids[0])
+        await cache.removeText(for: ids[1])
+        expected["bravo"] = nil
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        let databasePath = databaseURL.path
+        await cache.setBeforeSearchSnapshotHookForTesting {
+            var connection: OpaquePointer?
+            guard sqlite3_open_v2(databasePath, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else { return }
+            // main's repairIndexIfNeeded, verbatim.
+            sqlite3_exec(connection, """
+                DELETE FROM frame_text_fts;
+                INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;
+                """, nil, nil, nil)
+            sqlite3_close(connection)
+        }
+        let hits = try await cache.searchFrameIDs(matching: "ch")
+        XCTAssertEqual(hits, [try XCTUnwrap(expected["charlie"])])
+        for (word, id) in expected {
+            let later = try await cache.searchFrameIDs(matching: String(word.prefix(2)))
+            XCTAssertEqual(later, [id], word)
+        }
     }
 
     /// An older version's FTS repair rewrites frame_text_fts with new rowids
