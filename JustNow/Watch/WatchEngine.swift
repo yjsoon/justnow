@@ -17,8 +17,10 @@ actor WatchEngine {
     private let auditLog: WatchAuditLog
     /// Whether the local endpoint is accepting connections at this moment.
     private let endpointIsListening: @Sendable () -> Bool
+    private let onStatusChange: @Sendable (WatchStatus) -> Void
     /// Writes one line to the diagnostics log. Lines never contain prompt text.
     private let log: @Sendable (String) -> Void
+    private var lastStatus: WatchStatus?
     private var tracker = ApprovalPromptTracker()
     private var pressesInFlight: Set<String> = []
 
@@ -27,22 +29,22 @@ actor WatchEngine {
         channels: [any WatchAlertChannel],
         auditLog: WatchAuditLog,
         endpointIsListening: @escaping @Sendable () -> Bool,
+        onStatusChange: @escaping @Sendable (WatchStatus) -> Void = { _ in },
         log: @escaping @Sendable (String) -> Void
     ) {
         self.settings = settings
         self.channels = channels
         self.auditLog = auditLog
         self.endpointIsListening = endpointIsListening
+        self.onStatusChange = onStatusChange
         self.log = log
     }
 
     /// Polls until the task is cancelled.
     func run() async {
-        if !AXIsProcessTrusted() {
-            log("Accessibility is not granted; prompts will be reported without text or buttons")
-        }
         let processNames = Set(settings.processNames)
         while !Task.isCancelled {
+            reportStatusIfChanged()
             let windows = ApprovalWindowScanner.scan(processNames: processNames)
             let newPrompts = tracker.update(windows: windows, read: AccessibilityDialogReader.read)
             for prompt in newPrompts {
@@ -103,6 +105,17 @@ actor WatchEngine {
     }
 
     // MARK: - Private
+
+    /// Accessibility can be granted or taken away while Watch runs.
+    private func reportStatusIfChanged() {
+        let status = WatchStatus.current
+        guard status != lastStatus else { return }
+        lastStatus = status
+        if status == .needsAccessibility {
+            log("Accessibility is not granted; prompts will be reported without text or buttons")
+        }
+        onStatusChange(status)
+    }
 
     private func announce(_ prompt: ApprovalPrompt) async {
         // Prompt text is the user's business; diagnostics record only the shape.

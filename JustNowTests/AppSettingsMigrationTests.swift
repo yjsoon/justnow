@@ -68,7 +68,7 @@ final class AppSettingsMigrationTests: XCTestCase {
 
         XCTAssertEqual(defaults.double(forKey: AppStorageKey.captureInterval), 0.5)
         XCTAssertEqual(defaults.double(forKey: AppStorageKey.recentTimelineWindowSeconds), 300)
-        XCTAssertEqual(defaults.integer(forKey: AppStorageKey.settingsMigrationVersion), 1)
+        XCTAssertEqual(defaults.integer(forKey: AppStorageKey.settingsMigrationVersion), 2)
     }
 
     func testExistingInstallKeepsExplicitValues() {
@@ -89,7 +89,7 @@ final class AppSettingsMigrationTests: XCTestCase {
 
         XCTAssertNil(defaults.object(forKey: AppStorageKey.captureInterval))
         XCTAssertNil(defaults.object(forKey: AppStorageKey.recentTimelineWindowSeconds))
-        XCTAssertEqual(defaults.integer(forKey: AppStorageKey.settingsMigrationVersion), 1)
+        XCTAssertEqual(defaults.integer(forKey: AppStorageKey.settingsMigrationVersion), 2)
     }
 
     func testMigrationOnlyRunsOnce() {
@@ -100,6 +100,67 @@ final class AppSettingsMigrationTests: XCTestCase {
 
         XCTAssertNil(defaults.object(forKey: AppStorageKey.captureInterval))
         XCTAssertNil(defaults.object(forKey: AppStorageKey.recentTimelineWindowSeconds))
+    }
+
+    // MARK: - Mode
+
+    func testExistingInstallKeepsRewindingWithoutBeingAsked() {
+        let defaults = makeDefaults()
+
+        AppSettingsMigration.migrateIfNeeded(defaults: defaults, existingInstall: true)
+
+        XCTAssertEqual(AppMode.stored(in: defaults), .rewind)
+    }
+
+    func testInstallAlreadyMigratedOnceGainsRewindWithoutLegacyDefaults() {
+        let defaults = makeDefaults()
+        defaults.set(1, forKey: AppStorageKey.settingsMigrationVersion)
+
+        AppSettingsMigration.migrateIfNeeded(defaults: defaults, existingInstall: true)
+
+        XCTAssertEqual(AppMode.stored(in: defaults), .rewind)
+        XCTAssertNil(defaults.object(forKey: AppStorageKey.captureInterval))
+        XCTAssertNil(defaults.object(forKey: AppStorageKey.recentTimelineWindowSeconds))
+    }
+
+    func testExistingInstallWithWatchAlreadyOnRunsBoth() {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: WatchSettings.Key.isEnabled)
+
+        AppSettingsMigration.migrateIfNeeded(defaults: defaults, existingInstall: true)
+
+        XCTAssertEqual(AppMode.stored(in: defaults), .both)
+    }
+
+    func testNewInstallHasNoModeUntilOneIsChosenEvenAfterRelaunching() {
+        let defaults = makeDefaults()
+        AppSettingsMigration.migrateIfNeeded(defaults: defaults, existingInstall: false)
+        XCTAssertNil(AppMode.stored(in: defaults))
+
+        // Quitting at the first-launch question leaves preferences behind, so
+        // the second launch looks like an existing install. It must still ask.
+        AppSettingsMigration.migrateIfNeeded(defaults: defaults, existingInstall: true)
+
+        XCTAssertNil(AppMode.stored(in: defaults))
+    }
+
+    func testEachModeIsRestoredAsChosen() {
+        for mode in AppMode.allCases {
+            let defaults = makeDefaults()
+
+            mode.store(in: defaults)
+
+            XCTAssertEqual(AppMode.stored(in: defaults), mode)
+            XCTAssertEqual(WatchSettings.load(from: defaults).isEnabled, mode != .rewind)
+        }
+    }
+
+    func testBothSwitchesOffReadsAsRewind() {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: AppStorageKey.rewindEnabled)
+        defaults.set(false, forKey: WatchSettings.Key.isEnabled)
+
+        XCTAssertEqual(AppMode.stored(in: defaults), .rewind)
     }
 
     func testExistingInstallDetectionUsesPreferencesOrStorage() {

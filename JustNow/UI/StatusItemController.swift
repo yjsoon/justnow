@@ -8,6 +8,8 @@ enum StatusMenuItemTag: Int {
     case permissionHelp = 103
     case showTimeline = 104
     case relaunchForPermission = 105
+    case watchStatus = 106
+    case accessibilityHelp = 107
 }
 
 struct StatusItemControllerActions {
@@ -18,6 +20,7 @@ struct StatusItemControllerActions {
     let quitApp: () -> Void
     let showScreenRecordingHelp: () -> Void
     let relaunch: () -> Void
+    let showAccessibilitySettings: () -> Void
     let menuWillOpen: () -> Void
 }
 
@@ -172,6 +175,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private let statusBar: NSStatusBar
     private let actions: StatusItemControllerActions
+    /// Decides which rows the menu has and which glyphs the icon shows.
+    private let mode: AppMode
+    private var captureState: StatusItemCaptureState = .recording
+    private var watchStatus: WatchStatus = .active
 
     private let showTimelineItem: NSMenuItem
     private let pauseItem: NSMenuItem
@@ -179,12 +186,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let captureStatusItem: NSMenuItem
     private let permissionHelpItem: NSMenuItem
     private let relaunchItem: NSMenuItem
+    private let watchStatusItem: NSMenuItem
+    private let accessibilityHelpItem: NSMenuItem
 
     init(
         actions: StatusItemControllerActions,
+        mode: AppMode = .rewind,
         statusBar: NSStatusBar = .system
     ) {
         self.actions = actions
+        self.mode = mode
         self.statusBar = statusBar
         self.statusItem = statusBar.statusItem(withLength: NSStatusItem.variableLength)
         self.menu = NSMenu()
@@ -195,15 +206,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         captureStatusItem = NSMenuItem(title: "Capture: Starting...", action: nil, keyEquivalent: "")
         permissionHelpItem = NSMenuItem(title: "Screen Recording Help…", action: nil, keyEquivalent: "")
         relaunchItem = NSMenuItem(title: "Relaunch JustNow", action: nil, keyEquivalent: "")
+        watchStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        accessibilityHelpItem = NSMenuItem(title: "Allow Accessibility…", action: nil, keyEquivalent: "")
 
         super.init()
         setupMenu()
-        updateStatusItemButtonAppearance(state: .recording)
         setPaused(false)
         setFrameCount(0)
         setCaptureStatus(.starting)
         setPermissionHelpVisible(false)
         setRelaunchVisible(false)
+        setWatchStatus(.active)
     }
 
     deinit {
@@ -226,7 +239,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// system reason. The menu row below stays keyed to manual pause only,
     /// because the toggle acts on the user's pause intent.
     func setCaptureState(_ state: StatusItemCaptureState) {
-        updateStatusItemButtonAppearance(state: state)
+        captureState = state
+        updateStatusItemButtonAppearance()
+    }
+
+    /// Keeps the Watch row, its help item and the menu bar glyph in step.
+    func setWatchStatus(_ status: WatchStatus) {
+        watchStatus = status
+        watchStatusItem.title = "Watch: \(status.displayText)"
+        accessibilityHelpItem.isHidden = status != .needsAccessibility
+        accessibilityHelpItem.isEnabled = status == .needsAccessibility
+        updateStatusItemButtonAppearance()
     }
 
     func setPaused(_ isPaused: Bool) {
@@ -264,6 +287,41 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func setupMenu() {
+        if mode.keepsHistory {
+            addRewindItems()
+        }
+        if mode.watchesPrompts {
+            watchStatusItem.tag = StatusMenuItemTag.watchStatus.rawValue
+            watchStatusItem.isEnabled = false
+            menu.addItem(watchStatusItem)
+
+            accessibilityHelpItem.target = self
+            accessibilityHelpItem.action = #selector(handleShowAccessibilitySettings)
+            accessibilityHelpItem.tag = StatusMenuItemTag.accessibilityHelp.rawValue
+            menu.addItem(accessibilityHelpItem)
+        }
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleShowSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(handleCheckForUpdates), keyEquivalent: "")
+        updatesItem.target = self
+        menu.addItem(updatesItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit JustNow", action: #selector(handleQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        menu.delegate = self
+        statusItem.menu = menu
+    }
+
+    private func addRewindItems() {
         showTimelineItem.target = self
         showTimelineItem.action = #selector(handleShowTimeline)
         showTimelineItem.tag = StatusMenuItemTag.showTimeline.rawValue
@@ -300,25 +358,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         relaunchItem.action = #selector(handleRelaunch)
         relaunchItem.tag = StatusMenuItemTag.relaunchForPermission.rawValue
         menu.addItem(relaunchItem)
-
-        menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleShowSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(handleCheckForUpdates), keyEquivalent: "")
-        updatesItem.target = self
-        menu.addItem(updatesItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: "Quit JustNow", action: #selector(handleQuit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        menu.delegate = self
-        statusItem.menu = menu
     }
 
     private func makeMenuActionView(for item: NSMenuItem) -> StatusMenuActionItemView {
@@ -327,36 +366,86 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         return view
     }
 
-    private func updateStatusItemButtonAppearance(state: StatusItemCaptureState) {
+    private func updateStatusItemButtonAppearance() {
         guard let button = statusItem.button else { return }
+        let rewind = mode.keepsHistory ? rewindGlyph() : nil
+        let watch = mode.watchesPrompts ? watchGlyph() : nil
+
+        let image: NSImage?
         let accessibilityDescription: String
+        switch (rewind, watch) {
+        case let (rewind?, watch?):
+            image = Self.sideBySide(rewind.image, watch.image)
+            accessibilityDescription = "\(rewind.description), \(watch.description)"
+        case let (nil, watch?):
+            image = watch.image
+            accessibilityDescription = "JustNow (\(watch.description))"
+        default:
+            image = rewind?.image
+            accessibilityDescription = rewind?.description ?? "JustNow"
+        }
+
+        image?.isTemplate = true
+        image?.accessibilityDescription = accessibilityDescription
+        button.image = image
+        button.imagePosition = .imageOnly
+        button.title = ""
+    }
+
+    private func rewindGlyph() -> (image: NSImage?, description: String) {
+        let description: String
         let assetName: String
-        switch state {
+        switch captureState {
         case .recording:
-            accessibilityDescription = "JustNow"
+            description = "JustNow"
             assetName = "StatusBarRecording"
         case .pausedManually:
-            accessibilityDescription = "JustNow (Paused)"
+            description = "JustNow (Paused)"
             assetName = "StatusBarIdle"
         case .pausedForSystemReason:
-            accessibilityDescription = "JustNow (Not Recording)"
+            description = "JustNow (Not Recording)"
             assetName = "StatusBarSystemPause"
         }
 
-        if let image = NSImage(named: assetName)?.copy() as? NSImage {
-            image.isTemplate = true
-            image.accessibilityDescription = accessibilityDescription
-            button.image = image
-        } else {
-            button.image = NSImage(
-                systemSymbolName: "clock.arrow.circlepath",
-                accessibilityDescription: accessibilityDescription
-            )
-            button.image?.isTemplate = true
+        let image = NSImage(named: assetName)?.copy() as? NSImage
+            ?? NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        return (image, description)
+    }
+
+    /// An open eye while prompts can be read, a struck-through one while
+    /// Accessibility is missing.
+    private func watchGlyph() -> (image: NSImage?, description: String) {
+        let description: String
+        let symbolName: String
+        switch watchStatus {
+        case .active:
+            description = "Watching"
+            symbolName = "eye"
+        case .needsAccessibility:
+            description = "Watch Needs Accessibility"
+            symbolName = "eye.slash"
         }
 
-        button.imagePosition = .imageOnly
-        button.title = ""
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        return (image, description)
+    }
+
+    /// One status item image holding both glyphs, for the Both mode.
+    private static func sideBySide(_ leading: NSImage?, _ trailing: NSImage?) -> NSImage? {
+        guard let leading, let trailing else { return leading ?? trailing }
+        let spacing: CGFloat = 4
+        let size = NSSize(
+            width: leading.size.width + spacing + trailing.size.width,
+            height: max(leading.size.height, trailing.size.height)
+        )
+        return NSImage(size: size, flipped: false) { _ in
+            leading.draw(at: NSPoint(x: 0, y: (size.height - leading.size.height) / 2),
+                         from: .zero, operation: .sourceOver, fraction: 1)
+            trailing.draw(at: NSPoint(x: leading.size.width + spacing, y: (size.height - trailing.size.height) / 2),
+                          from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
     }
 
     @objc private func handleShowTimeline() {
@@ -385,5 +474,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func handleRelaunch() {
         actions.relaunch()
+    }
+
+    @objc private func handleShowAccessibilitySettings() {
+        actions.showAccessibilitySettings()
     }
 }

@@ -5,8 +5,8 @@
 
 import Foundation
 
-/// Starts and stops Watch mode from its settings. Watch is off unless
-/// `watchEnabled` is set, and it runs beside the rewind capture loop without
+/// Starts and stops Watch from its settings. Watch runs only when the mode
+/// includes it (`watchEnabled`), beside the rewind capture loop and without
 /// sharing any state with it.
 final class WatchController {
     private var tasks: [Task<Void, Never>] = []
@@ -14,11 +14,12 @@ final class WatchController {
 
     static func startIfEnabled(
         settings: WatchSettings = .load(),
-        diagnostics: any DiagnosticsLogSink = DiagnosticsLog.shared
+        diagnostics: any DiagnosticsLogSink = DiagnosticsLog.shared,
+        onStatusChange: @escaping @MainActor @Sendable (WatchStatus) -> Void = { _ in }
     ) -> WatchController? {
         guard settings.isEnabled else { return nil }
         let controller = WatchController()
-        controller.start(settings: settings, diagnostics: diagnostics)
+        controller.start(settings: settings, diagnostics: diagnostics, onStatusChange: onStatusChange)
         return controller
     }
 
@@ -29,7 +30,11 @@ final class WatchController {
         endpoint = nil
     }
 
-    private func start(settings: WatchSettings, diagnostics: any DiagnosticsLogSink) {
+    private func start(
+        settings: WatchSettings,
+        diagnostics: any DiagnosticsLogSink,
+        onStatusChange: @escaping @MainActor @Sendable (WatchStatus) -> Void
+    ) {
         let log: @Sendable (String) -> Void = { message in
             Task { @MainActor in diagnostics.log("Watch", message) }
         }
@@ -43,6 +48,9 @@ final class WatchController {
             channels: channels,
             auditLog: .live,
             endpointIsListening: { endpoint?.isListening ?? false },
+            onStatusChange: { status in
+                Task { @MainActor in onStatusChange(status) }
+            },
             log: log
         )
 

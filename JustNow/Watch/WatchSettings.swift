@@ -5,8 +5,10 @@
 
 import Foundation
 
-/// Watch's configuration. The spike has no Settings UI: set these with
-/// `defaults write sg.tk.JustNow <key> <value>` and relaunch.
+/// Watch's configuration, read once when Watch starts. `watchEnabled` follows
+/// the mode chosen in Settings and the ntfy topics are generated; the rest has
+/// no Settings UI yet: set it with `defaults write sg.tk.JustNow <key> <value>`
+/// and relaunch.
 nonisolated struct WatchSettings: Equatable, Sendable {
     enum Key {
         static let isEnabled = "watchEnabled"
@@ -89,6 +91,22 @@ nonisolated struct WatchSettings: Equatable, Sendable {
             )
         }
         return settings
+    }
+
+    /// Gives Watch its default alert setup: one generated ntfy topic for alerts
+    /// and another for the phone's answers. Topics that exist are kept.
+    static func ensureNtfyTopics(in defaults: UserDefaults = .standard) {
+        for key in [Key.ntfyTopic, Key.ntfyReplyTopic] where nonEmpty(defaults.string(forKey: key)) == nil {
+            defaults.set(generatedNtfyTopic(), forKey: key)
+        }
+    }
+
+    /// A ntfy topic is readable by anyone who knows its name, so the name is
+    /// 128 random bits.
+    static func generatedNtfyTopic() -> String {
+        var generator = SystemRandomNumberGenerator()
+        let bits = (0..<2).map { _ in String(UInt64.random(in: .min ... .max, using: &generator), radix: 16) }
+        return "justnow-" + bits.map { String(repeating: "0", count: 16 - $0.count) + $0 }.joined()
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

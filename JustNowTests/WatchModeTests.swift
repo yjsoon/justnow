@@ -248,6 +248,56 @@ final class WatchModeTests: XCTestCase {
 
     // MARK: - ntfy
 
+    func testChoosingWatchGeneratesSeparateAlertAndReplyTopics() throws {
+        let defaults = try makeWatchDefaults()
+
+        AppMode.watch.store(in: defaults)
+
+        let settings = WatchSettings.load(from: defaults)
+        let topic = try XCTUnwrap(settings.ntfyTopic)
+        let replyTopic = try XCTUnwrap(settings.ntfyReplyTopic)
+        XCTAssertNotEqual(topic, replyTopic)
+        for name in [topic, replyTopic] {
+            // 128 random bits, in characters ntfy accepts in a topic name.
+            XCTAssertNotNil(name.wholeMatch(of: /justnow-[0-9a-f]{32}/))
+        }
+        XCTAssertEqual(
+            settings.responseRoute(endpointIsListening: false),
+            .ntfyReply(server: WatchSettings.defaultNtfyServer, topic: replyTopic)
+        )
+    }
+
+    func testTopicsThePhoneAlreadySubscribedToAreKept() throws {
+        let defaults = try makeWatchDefaults()
+        defaults.set("my-alerts", forKey: WatchSettings.Key.ntfyTopic)
+
+        AppMode.both.store(in: defaults)
+        let replyTopic = try XCTUnwrap(WatchSettings.load(from: defaults).ntfyReplyTopic)
+        // Switching modes again must not strand the phone on a stale topic.
+        AppMode.watch.store(in: defaults)
+
+        let settings = WatchSettings.load(from: defaults)
+        XCTAssertEqual(settings.ntfyTopic, "my-alerts")
+        XCTAssertEqual(settings.ntfyReplyTopic, replyTopic)
+    }
+
+    func testChoosingRewindGeneratesNoTopics() throws {
+        let defaults = try makeWatchDefaults()
+
+        AppMode.rewind.store(in: defaults)
+
+        XCTAssertNil(WatchSettings.load(from: defaults).ntfyTopic)
+    }
+
+    private func makeWatchDefaults() throws -> UserDefaults {
+        let suiteName = "WatchModeTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        return defaults
+    }
+
     func testNtfyAlertCarriesTheImageAndAnswerButtons() throws {
         let channel = NtfyAlertChannel(server: URL(string: "https://ntfy.example")!, topic: "topic")
         let alert = WatchAlert(

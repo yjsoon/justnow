@@ -9,6 +9,8 @@ import Sparkle
 @MainActor
 @Observable
 final class SettingsContext {
+    /// The mode this launch runs in. A different saved mode waits for a relaunch.
+    var launchMode: AppMode = .rewind
     var frameBuffer: FrameBuffer?
     var launchAtLoginManager: LaunchAtLoginManager? {
         didSet { refreshLaunchAtLoginState() }

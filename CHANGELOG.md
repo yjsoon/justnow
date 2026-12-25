@@ -4,6 +4,9 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Add Watch, which alerts your phone when this Mac asks for approval. Choose Rewind, Watch or Both the first time JustNow opens, or under Mode in Settings > General. Watch on its own keeps no screen history, and the menu bar icon shows which of the two is running. Alerts go through a private ntfy topic that JustNow generates and shows in Settings > Watch. If you already use JustNow, it keeps rewinding as before.
+
 ## [1.5.11] - 2026-12-25
 
 ### Changed
