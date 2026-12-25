@@ -69,6 +69,21 @@ nonisolated private func textCacheUnicodeContains(
         sqlite3_result_int(context, 0)
         return
     }
+    // The token is constant for a statement, so SQLite keeps its prefilter
+    // as auxiliary data for every row.
+    let prefilter: UnicodeContainsPrefilter
+    if let cached = sqlite3_get_auxdata(context, 1) {
+        prefilter = Unmanaged<UnicodeContainsPrefilter>.fromOpaque(cached).takeUnretainedValue()
+    } else {
+        prefilter = UnicodeContainsPrefilter(token: String(cString: token))
+        sqlite3_set_auxdata(context, 1, Unmanaged.passRetained(prefilter).toOpaque()) {
+            Unmanaged<UnicodeContainsPrefilter>.fromOpaque($0!).release()
+        }
+    }
+    guard prefilter.mayMatch(text) else {
+        sqlite3_result_int(context, 0)
+        return
+    }
     let contains = String(cString: text).range(of: String(cString: token), options: .caseInsensitive) != nil
     sqlite3_result_int(context, contains ? 1 : 0)
 }

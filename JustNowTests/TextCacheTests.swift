@@ -432,6 +432,46 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(scansAfterUnicodeToken, 1)
     }
 
+    /// The substring scan skips rows with a byte-level prefilter. Seeded
+    /// texts mix each token's case, normalization and folding variants with
+    /// hostile neighbours; every row Foundation matches must still be found.
+    func testUnicodeSubstringPrefilterKeepsEveryFoundationMatch() async throws {
+        let cache = TextCache(directory: directory)
+        let tokens = [
+            "café", "CAFE\u{301}", "straße", "STRASSE", "ẞ", "İstanbul", "ı", "ΟΔΟΣ", "ς", "\u{212A}",
+            "ſ", "ﬁnd", "ﬃ", "ﬓ", "մն", "１２３", "한국", "\u{1112}\u{1161}\u{11AB}", "京都", "𠮷",
+            "Привет", "ᲀ", "ǅ", "ŉ", "ΐ", "ᾳ", "\u{212B}", "\u{2126}", "हिंदी", "\u{345}", "Ꭰ", "\u{13F8}",
+        ]
+        let neighbours = ["", "x", "S", "ss", "é", "\u{301}", "ß", "İ", "ﬁ", "京", "а", "😀", "\u{200D}", "ǉ", "ι"]
+        func variants(_ token: String) -> [String] {
+            [token, token.lowercased(), token.uppercased(), token.decomposedStringWithCanonicalMapping,
+             token.precomposedStringWithCompatibilityMapping, token.folding(options: .caseInsensitive, locale: nil)]
+        }
+        var rng = SeededGenerator(seed: 0x10_A5C1)
+        var texts: [UUID: String] = [:]
+        for index in 0..<400 {
+            let parts = (0..<Int(rng.next() % 3) + 1).map { _ in
+                let variant = variants(tokens[Int(rng.next() % UInt64(tokens.count))])
+                return variant[Int(rng.next() % UInt64(variant.count))]
+            }
+            let text = parts.map { neighbours[Int(rng.next() % UInt64(neighbours.count))] + $0 }.joined()
+                + neighbours[Int(rng.next() % UInt64(neighbours.count))]
+            let id = UUID()
+            texts[id] = text
+            await cache.setText(text, for: id, timestamp: Date(timeIntervalSince1970: Double(index)))
+        }
+
+        var foundationMatches = 0
+        for token in tokens.flatMap(variants) where !token.allSatisfy(\.isASCII) {
+            let hits = try await cache.searchFrameIDs(matching: token)
+            for (id, text) in texts where text.range(of: token, options: .caseInsensitive) != nil {
+                foundationMatches += 1
+                XCTAssertTrue(hits.contains(id), "token=\(token.debugDescription) text=\(text.debugDescription)")
+            }
+        }
+        XCTAssertGreaterThan(foundationMatches, 1_000, "The corpus must exercise many real matches")
+    }
+
     func testSymlinkedDatabaseIsRejectedWithoutTouchingExternalFile() async throws {
         let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
