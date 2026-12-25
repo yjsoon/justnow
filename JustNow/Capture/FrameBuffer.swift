@@ -112,6 +112,13 @@ private struct AcceptedCaptureObservation {
     let timestamp: Date
 }
 
+/// The last JPEG encoded for a display and the capture it came from.
+private struct EncodedCapture {
+    let image: CGImage
+    let quality: CGFloat
+    let jpegData: Data
+}
+
 private struct PendingCaptureSessionClose {
     let session: CaptureSession
     let reason: CaptureSessionEndReason
@@ -162,6 +169,12 @@ class FrameBuffer {
     /// payloads remain available for direct text grab and image viewing.
     private var durablePhysicalFrameIDs: Set<UUID> = []
     private var lastAcceptedObservation: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
+    /// Hybrid mode only. A capture whose pixels are byte-identical to the
+    /// previous one reuses its JPEG instead of encoding again (about 24 ms at
+    /// 5K); the repository then extends the span as for any equal payload.
+    /// Holds one capture and one JPEG per display until memory pressure, the
+    /// end of the capture session, or a clear.
+    private var lastEncodedCapture: [CaptureDisplayKey: EncodedCapture] = [:]
     private let diagnosticsLog: DiagnosticsLogSink?
     private let frameRepository: any FrameRepository
     /// Effective source configuration fixed when this buffer was constructed.
@@ -823,6 +836,8 @@ class FrameBuffer {
         while let ingestProcessorTask {
             await ingestProcessorTask.value
         }
+        // Do not hold full captures while paused or asleep.
+        lastEncodedCapture.removeAll()
         try await repositoryReconciliationGate.withPermitIgnoringCancellation {
             guard repositoryGeneration == self.repositoryEffectGeneration else { return }
             try await self.retryPendingCaptureSessionCloseIfNeeded(
@@ -961,6 +976,7 @@ class FrameBuffer {
         nextTimelineOrder = 0
         durablePhysicalFrameIDs.removeAll()
         lastAcceptedObservation.removeAll()
+        lastEncodedCapture.removeAll()
         frames.removeAll()
         frameLookup.removeAll()
         decodedCacheGeneration += 1
@@ -1068,6 +1084,8 @@ class FrameBuffer {
         while let ingestProcessorTask {
             await ingestProcessorTask.value
         }
+        // Frees the retained capture, and lets ring eviction free its JPEG.
+        lastEncodedCapture.removeAll()
         let repositoryGeneration = repositoryEffectGeneration
         let result = await repositoryReconciliationGate.withPermitIgnoringCancellation {
             guard repositoryGeneration == self.repositoryEffectGeneration else {
@@ -1346,14 +1364,31 @@ class FrameBuffer {
                 displayName: displayName
             )
             let quality = saveOptions.quality
-            guard let jpegData = await jpegEncoder.encode(cgImage, quality: quality) else {
-                guard !Task.isCancelled, generation == ingestGeneration else {
-                    return .retryAfterClear
+            let displayKey = CaptureDisplayKey(displayID)
+            let jpegData: Data
+            if admissionMode == .hybridEveryCapture,
+               let previous = lastEncodedCapture[displayKey],
+               previous.quality == quality,
+               await CapturePixels.areIdentical(cgImage, previous.image) {
+                jpegData = previous.jpegData
+            } else {
+                guard let encoded = await jpegEncoder.encode(cgImage, quality: quality) else {
+                    guard !Task.isCancelled, generation == ingestGeneration else {
+                        return .retryAfterClear
+                    }
+                    throw FrameStoreError.imageEncodingFailed
                 }
-                throw FrameStoreError.imageEncodingFailed
+                jpegData = encoded
             }
             guard !Task.isCancelled, generation == ingestGeneration else {
                 return .retryAfterClear
+            }
+            if admissionMode == .hybridEveryCapture {
+                lastEncodedCapture[displayKey] = EncodedCapture(
+                    image: cgImage,
+                    quality: quality,
+                    jpegData: jpegData
+                )
             }
             let repositoryGeneration = repositoryEffectGeneration
             let reconciliationResult = try await repositoryReconciliationGate.withPermitIgnoringCancellation {

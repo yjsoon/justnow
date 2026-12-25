@@ -308,6 +308,90 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(statistics.volatileObservationCount, 2)
     }
 
+    func testHybridUnchangedPixelsReuseEachDisplaysJPEGAndAnyPixelChangeIsEncoded() async throws {
+        func screen(changedPixel: (x: Int, y: Int)? = nil) throws -> CGImage {
+            try XCTUnwrap(TestImageFactory.makeImage(width: 70, height: 40) { x, y in
+                if let changedPixel, changedPixel == (x, y) { return (201, 13, 77) }
+                return (UInt8(x * 3 % 256), UInt8(y * 5 % 256), UInt8((x ^ y) % 256))
+            })
+        }
+        let encoder = SequencedJPEGEncoderProbe(data: (1...8).map { Data(repeating: UInt8($0), count: 16) })
+        let store = try FrameStore(directory: directory)
+        let repository = HybridFrameRepository(frameStore: store, byteCap: 1_000)
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository,
+            historyStorageMode: .hybridRAM(byteCap: 1_000),
+            jpegEncoder: FrameJPEGEncoder { image, quality in
+                encoder.encode(image: image, quality: quality)
+            }
+        )
+        let base = Date()
+        try await buffer.beginCaptureSession(at: base)
+        let first = DisplayInfo(id: UUID(), displayID: 1, name: "First")
+        let second = DisplayInfo(id: UUID(), displayID: 2, name: "Second")
+
+        // Each capture is a new image, as from ScreenCaptureKit. Interleaved
+        // displays must not overwrite each other's previous frame.
+        await buffer.addFrameSync(try screen(), timestamp: base, display: first)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.1), display: second)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.25), display: first)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.35), display: second)
+        XCTAssertEqual(encoder.invocationCount, 2)
+
+        await buffer.addFrameSync(
+            try screen(changedPixel: (x: 67, y: 21)),
+            timestamp: base.addingTimeInterval(0.5),
+            display: first
+        )
+        XCTAssertEqual(encoder.invocationCount, 3, "A single changed pixel must be encoded and stored")
+
+        let entries = buffer.getTimelineEntries()
+        let firstSpans = entries.filter { $0.span.displayID == first.id }
+        let secondSpans = entries.filter { $0.span.displayID == second.id }
+        XCTAssertEqual(firstSpans.map(\.span.observationCount).sorted(), [1, 2])
+        XCTAssertEqual(secondSpans.map(\.span.observationCount), [2])
+
+        // Pressure and the end of a session drop the retained captures, so
+        // the next one encodes again.
+        _ = await buffer.respondToMemoryPressure(.warning)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.6), display: second)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.7), display: second)
+        XCTAssertEqual(encoder.invocationCount, 4)
+        try await buffer.endCaptureSession(reason: .paused)
+        try await buffer.beginCaptureSession(at: base.addingTimeInterval(1))
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(1.1), display: second)
+        XCTAssertEqual(encoder.invocationCount, 5)
+    }
+
+    func testAllDiskEncodesEveryAdmittedCaptureEvenWhenUnchanged() async throws {
+        let jpeg = try XCTUnwrap(ImageEncoder.jpegData(from: try makeStructuredImage(seed: 711), quality: 0.8))
+        let encoder = SequencedJPEGEncoderProbe(data: [jpeg])
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .allDisk,
+            jpegEncoder: FrameJPEGEncoder { image, quality in
+                encoder.encode(image: image, quality: quality)
+            }
+        )
+        let base = Date()
+        try await buffer.beginCaptureSession(at: base)
+        let spacing = DuplicateFramePolicy.standard.minimumSpacing + 1
+
+        await buffer.addFrameSync(try makeStructuredImage(seed: 711), timestamp: base, display: nil)
+        await buffer.addFrameSync(
+            try makeStructuredImage(seed: 711),
+            timestamp: base.addingTimeInterval(spacing),
+            display: nil
+        )
+
+        XCTAssertEqual(encoder.invocationCount, 2)
+    }
+
     func testHybridExactDuplicatesAvoidDurableAndTextCacheWritesBetweenAnchors() async throws {
         let firstImage = try makeStructuredImage(seed: 702)
         let secondImage = firstImage
