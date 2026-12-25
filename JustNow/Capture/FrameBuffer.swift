@@ -718,7 +718,10 @@ class FrameBuffer {
     /// The frame decoded off the main thread to fit `fittingPixelSize`, so the
     /// overlay's draw is a copy rather than a JPEG decode and resample.
     func getPreviewImage(for frame: StoredFrame, fittingPixelSize: CGSize) async throws -> CGImage {
-        try await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize).image
+        // Prefetch may still be running at the previous overlay size; only the
+        // displayed-frame request defines which size the cache should keep.
+        latestPreviewFittingPixelSize = fittingPixelSize
+        return try await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize).image
     }
 
     /// Loads `frames` in order, after evicting previews for every other frame
@@ -1277,7 +1280,6 @@ class FrameBuffer {
     ) async throws -> FramePreviewImage {
         let frameID = frame.id
         let key = frameID as NSUUID
-        latestPreviewFittingPixelSize = fittingPixelSize
         if let cached = previewImageCache.object(forKey: key), cached.fittingPixelSize == fittingPixelSize {
             return cached
         }
@@ -1325,8 +1327,11 @@ class FrameBuffer {
                 inFlightPreviewLoads.removeValue(forKey: loadKey)
             }
             // A render that finished after its callers moved on is still cached.
+            // Prefetch before any overlay request may fill an empty size; once
+            // the overlay has asked, a stale size must not replace that entry.
             if case .success(let preview) = result, frameLookup[frame.id] != nil,
-               fittingPixelSize == latestPreviewFittingPixelSize {
+               latestPreviewFittingPixelSize == nil
+                || fittingPixelSize == latestPreviewFittingPixelSize {
                 previewImageCache.setObject(preview, forKey: key, cost: preview.byteCost)
                 cachedPreviewFrameIDs.insert(frameID)
             }
