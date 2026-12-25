@@ -481,7 +481,12 @@ actor TextCache {
         guard db != nil else {
             throw sqliteError(message: "Text cache database is unavailable")
         }
-        if let mapVersion = ftsMapDataVersion, (try? dataVersion()) != mapVersion {
+        if ftsMapDataVersion == nil {
+            // A search can run before the background open has loaded the
+            // map. Hits resolve through the map only once it is loaded, so
+            // load it now rather than look up every hit in SQLite.
+            loadFTSFrameIDs()
+        } else if let mapVersion = ftsMapDataVersion, (try? dataVersion()) != mapVersion {
             // Another connection committed since the map was loaded. It may
             // also have renumbered rows under the index, so searches use
             // `frame_text_fts` until the index is checked again.
@@ -1242,7 +1247,11 @@ actor TextCache {
 
     private func finishOpening() async {
         migrateLegacyCacheIfNeeded()
-        loadFTSFrameIDs()
+        // A search may already have loaded it; rows written since resolve
+        // through the map or, once, through SQLite.
+        if ftsMapDataVersion == nil {
+            loadFTSFrameIDs()
+        }
         if usesPrefixIndex {
             startPrefixIndexBuildIfNeeded()
         } else {
