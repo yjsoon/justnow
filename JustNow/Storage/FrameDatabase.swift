@@ -280,6 +280,10 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
     }
 
     func activeTimelineEntry(displayID: UUID?) throws -> TimelineEntry? {
+        // Same result as "the highest-sequence span with a frame, on this
+        // display, in any open session", but each open session's newest span
+        // is one seek into `idx_frame_spans_session_display`, so the cost no
+        // longer grows with the display's history.
         let entries = try timelineEntries(
             sql:
                 """
@@ -290,11 +294,19 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
                        frames.filename, frames.thumbnail_filename, frames.file_size,
                        frames.display_id, frames.display_name
                 FROM frame_spans AS spans
-                JOIN capture_sessions AS sessions ON sessions.id = spans.session_id
                 JOIN frames ON frames.id = spans.frame_id
-                WHERE sessions.ended_at IS NULL AND spans.display_id IS ?
-                ORDER BY spans.sequence DESC
-                LIMIT 1;
+                WHERE spans.sequence = (
+                    SELECT MAX((
+                        SELECT latest.sequence
+                        FROM frame_spans AS latest
+                        JOIN frames AS latest_frame ON latest_frame.id = latest.frame_id
+                        WHERE latest.session_id = sessions.id AND latest.display_id IS ?1
+                        ORDER BY latest.sequence DESC
+                        LIMIT 1
+                    ))
+                    FROM capture_sessions AS sessions
+                    WHERE sessions.ended_at IS NULL
+                );
                 """,
             bind: { statement in
                 guard self.bindOptionalText(displayID?.uuidString, to: statement, index: 1) else {
