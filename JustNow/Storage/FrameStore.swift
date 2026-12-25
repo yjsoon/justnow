@@ -1238,7 +1238,9 @@ actor FrameStore {
 
                 let payloadIsValid: Bool
                 do {
-                    let data = try FrameStoreFile.readRegularFile(at: payloadURL)
+                    // Mapped, so a length mismatch costs no I/O and decoding
+                    // the header touches only its pages, not the whole history.
+                    let data = try FrameStoreFile.mapRegularFile(at: payloadURL)
                     payloadIsValid = Int64(data.count) == metadata.fileSize
                         && ImageEncoder.cgImage(from: data) != nil
                 } catch {
@@ -1525,5 +1527,31 @@ nonisolated enum FrameStoreFile {
 
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         return try handle.readToEnd() ?? Data()
+    }
+
+    /// Maps a regular file read-only, so callers that only inspect its size or
+    /// header fault in just those pages instead of reading the whole file.
+    static func mapRegularFile(at url: URL) throws -> Data {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        defer { Darwin.close(descriptor) }
+
+        var fileStatus = stat()
+        guard fstat(descriptor, &fileStatus) == 0,
+              fileStatus.st_mode & S_IFMT == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        let size = Int(fileStatus.st_size)
+        guard size > 0 else { return Data() }
+
+        guard let mapping = mmap(nil, size, PROT_READ, MAP_PRIVATE, descriptor, 0),
+              mapping != MAP_FAILED else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return Data(bytesNoCopy: mapping, count: size, deallocator: .custom { pointer, count in
+            munmap(pointer, count)
+        })
     }
 }
