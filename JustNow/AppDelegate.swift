@@ -1363,9 +1363,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         let alert = NSAlert()
         alert.messageText = "JustNow Still Can't Capture"
         alert.informativeText = """
-        macOS continues to reject screen capture even though Screen Recording appears enabled. JustNow has slowed its retries to avoid repeated permission prompts and will keep trying in the background.
+        macOS is blocking capture even though Screen Recording looks turned on. JustNow will keep retrying.
 
-        If capture does not recover, open Screen Recording settings, remove the existing JustNow entry, then relaunch JustNow once so macOS can create a fresh permission record.
+        If it doesn't recover, remove JustNow from the Screen Recording list, then relaunch JustNow.
         """
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Open System Settings")
@@ -1469,9 +1469,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         let alert = NSAlert()
         alert.messageText = "Relaunch JustNow to Start Recording"
         alert.informativeText = """
-        Screen Recording is now turned on for JustNow.
-
-        JustNow must relaunch once before it can use the new permission. It quits and opens again by itself.
+        JustNow needs to relaunch once to use the new permission.
         """
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Relaunch JustNow")
@@ -1497,7 +1495,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             DiagnosticsLog.shared.log("App", "Another JustNow instance owns the history store; quitting this copy")
             let alert = NSAlert()
             alert.messageText = "JustNow Is Already Running"
-            alert.informativeText = "Another copy of JustNow is already running and keeping your history. Use its icon in the menu bar or your rewind shortcut. This copy will now quit."
+            alert.informativeText = "Another copy of JustNow is keeping your history. This copy will quit."
             alert.alertStyle = .informational
             alert.addButton(withTitle: "OK")
             NSApp.activate(ignoringOtherApps: true)

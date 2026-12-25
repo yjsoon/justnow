@@ -214,9 +214,6 @@ struct EmptyStateView: View {
             Text("No frames captured yet")
                 .font(.title2)
                 .foregroundStyle(.white.opacity(0.9))
-            Text("Keep the app running to build up history")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.6))
         }
         .padding(32)
         .compatGlassEffect(cornerRadius: 20)
@@ -319,9 +316,6 @@ struct ContentAreaView: View {
                 Text("No frames in this rewind window")
                     .font(.headline)
                     .foregroundStyle(.white.opacity(0.6))
-                Text("Search can still look through all indexed history.")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.45))
             }
         } else if viewModel.shouldShowSearchingState {
             SearchSearchingStateView()
@@ -335,9 +329,6 @@ struct ContentAreaView: View {
                 Text("No matches found")
                     .font(.headline)
                     .foregroundStyle(.white.opacity(0.6))
-                Text("Try a different word or broaden the time range.")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.45))
             }
         }
     }
