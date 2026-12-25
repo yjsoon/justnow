@@ -140,6 +140,24 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(reopenedShared, [kept, replacement, external])
     }
 
+    /// A search can load the rowid map before the background open migrates
+    /// legacy JSON text. The migrated rows must still resolve from the map.
+    func testLegacyJSONMigratedAfterEarlySearchResolvesFromRowIDMap() async throws {
+        let legacyFrame = UUID()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode([legacyFrame: "legacy echo"])
+            .write(to: directory.appendingPathComponent("text_cache.json"))
+        let cache = TextCache(directory: directory)
+        var hits = try await cache.searchFrameIDs(matching: "echo")
+        for _ in 0..<200 where hits.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            hits = try await cache.searchFrameIDs(matching: "echo")
+        }
+        let misses = await cache.ftsRowIDMissCountForTesting()
+        XCTAssertEqual(hits, [legacyFrame])
+        XCTAssertEqual(misses, 0, "Migrated rows must resolve from the rowid map")
+    }
+
     // MARK: Prefix index
 
     /// 1,100 frames span several build batches; even frames read
