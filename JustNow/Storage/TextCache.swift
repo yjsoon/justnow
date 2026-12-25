@@ -442,10 +442,6 @@ actor TextCache {
         guard db != nil else {
             throw sqliteError(message: "Text cache database is unavailable")
         }
-        // An index voided by an outside write is rebuilt at the next launch;
-        // searches never write.
-        let prefixState = (try? readPrefixIndexState()) ?? nil
-
         #if DEBUG
         let cancellation = TextCacheQueryCancellationState(onProgress: queryProgressHookForTesting)
         #else
@@ -460,7 +456,6 @@ actor TextCache {
                         includesSubstringFallback: Self.requiresTextScan(query),
                         literalTokens: literalTokens,
                         asciiMatchQuery: asciiMatchQuery,
-                        usesPrefixIndex: prefixState?.complete == true,
                         sinceEpoch: since?.timeIntervalSince1970
                     )
                 }
@@ -628,10 +623,7 @@ actor TextCache {
             if usesPrefixIndex {
                 createPrefixIndexIfPossible(on: connection)
             }
-            if try repairIndexIfNeeded(on: connection), prefixIndexExists(on: connection) {
-                // Repair renumbers frame_text_fts rows, so the copy is void.
-                try execute("UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;", on: connection)
-            }
+            try repairIndexIfNeeded(on: connection)
         } catch {
             sqlite3_close(connection)
             throw error
@@ -717,8 +709,7 @@ actor TextCache {
     /// unnecessary and quadratic with history size. Rebuild only when the FTS
     /// table drifts from the primary table, including same-count missing or
     /// duplicate rows.
-    @discardableResult
-    private static func repairIndexIfNeeded(on db: OpaquePointer) throws -> Bool {
+    private static func repairIndexIfNeeded(on db: OpaquePointer) throws {
         let primaryCount = (try? withPreparedStatement("SELECT COUNT(*) FROM frame_text;", on: db) { statement in
             sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
         }) ?? 0
@@ -746,12 +737,23 @@ actor TextCache {
             on: db
         )) ?? true
 
-        guard primaryCount != ftsCount || missingFromFTS || staleInFTS || staleTextInFTS else { return false }
+        guard primaryCount != ftsCount || missingFromFTS || staleInFTS || staleTextInFTS else { return }
 
         Self.logger.info("Repairing FTS index (primary=\(primaryCount), fts=\(ftsCount))")
-        try execute("DELETE FROM frame_text_fts;", on: db)
-        try execute("INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;", on: db)
-        return true
+        try execute("BEGIN IMMEDIATE;", on: db)
+        do {
+            try execute("DELETE FROM frame_text_fts;", on: db)
+            try execute("INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;", on: db)
+            if prefixIndexExists(on: db) {
+                // Repair renumbers frame_text_fts rows, so the prefix copy is
+                // void; voiding in the same transaction survives a kill.
+                try execute("UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;", on: db)
+            }
+            try execute("COMMIT;", on: db)
+        } catch {
+            try? execute("ROLLBACK;", on: db)
+            throw error
+        }
     }
 
     private static func hasRows(_ sql: String, on db: OpaquePointer) throws -> Bool {
@@ -907,7 +909,11 @@ actor TextCache {
                         built_through INTEGER NOT NULL,
                         complete INTEGER NOT NULL
                     );
-                    INSERT INTO frame_text_prefix_state(id, built_through, complete) VALUES (1, -1, 0);
+                    -- An empty store's empty index is already complete.
+                    INSERT INTO frame_text_prefix_state(id, built_through, complete)
+                    SELECT 1, -1, 0 WHERE EXISTS (SELECT 1 FROM frame_text)
+                    UNION ALL
+                    SELECT 1, \(prefixIndexCopied), 1 WHERE NOT EXISTS (SELECT 1 FROM frame_text);
                     CREATE TRIGGER frame_text_prefix_stale_on_insert AFTER INSERT ON frame_text BEGIN
                         UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;
                     END;
@@ -1084,7 +1090,9 @@ actor TextCache {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var copiedRows = 0
         do {
-            if let state = try readPrefixIndexState(), state.complete, try !prefixIndexCountMatches() {
+            if let state = try readPrefixIndexState(), state.complete {
+                // A verified index that still matches needs no write at all.
+                guard try !prefixIndexCountMatches() else { return }
                 try withTransaction {
                     try writePrefixIndexState(PrefixIndexState(builtThrough: -1, complete: false))
                 }
@@ -1379,11 +1387,15 @@ actor TextCache {
         includesSubstringFallback: Bool,
         literalTokens: [String],
         asciiMatchQuery: String?,
-        usesPrefixIndex: Bool,
         sinceEpoch: TimeInterval?
     ) throws -> Set<UUID> {
         var matches = Set<UUID>()
         if let matchQuery {
+            // Read with no suspension point before the MATCH, so a build that
+            // voids and empties the index cannot run in between. An index
+            // voided by an outside write is rebuilt at the next launch;
+            // searches never write.
+            let usesPrefixIndex = (try? readPrefixIndexState())??.complete == true
             let table = usesPrefixIndex ? "frame_text_prefix_fts" : "frame_text_fts"
             #if DEBUG
             if usesPrefixIndex { prefixIndexSearchCount += 1 }

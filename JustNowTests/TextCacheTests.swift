@@ -227,6 +227,37 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(searchesAfter - searchesBefore, 1)
     }
 
+    /// Repair renumbers frame_text_fts rows; a copy still marked complete
+    /// would resolve an overwritten frame's hits to a rowid that is gone.
+    func testPrefixIndexIsRebuiltAfterFTSRepair() async throws {
+        let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
+        let cache = TextCache(directory: directory)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let overwritten = try XCTUnwrap(even.first)
+        await cache.setText("omega", for: overwritten)
+        let hitsBeforeRepair = try await cache.searchFrameIDs(matching: "om")
+        XCTAssertEqual(hitsBeforeRepair, [overwritten])
+
+        let drifted = try XCTUnwrap(odd.first)
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(
+            connection, "DELETE FROM frame_text_fts WHERE frame_id = '\(drifted.uuidString)';", nil, nil, nil
+        ), SQLITE_OK)
+        sqlite3_close(connection)
+
+        let repaired = TextCache(directory: directory)
+        let hitsAfterRepair = try await repaired.searchFrameIDs(matching: "om")
+        XCTAssertEqual(hitsAfterRepair, [overwritten])
+        let rebuilt = await repaired.waitForPrefixIndexForTesting()
+        XCTAssertTrue(rebuilt)
+        let searchesBefore = await repaired.prefixIndexSearchCountForTesting()
+        let rebuiltHits = try await repaired.searchFrameIDs(matching: "om")
+        let searchesAfter = await repaired.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(rebuiltHits, [overwritten])
+        XCTAssertEqual(searchesAfter - searchesBefore, 1)
+    }
+
     /// A build killed between batches resumes from its committed progress,
     /// and a text write that bypasses TextCache (an older app version, or
     /// another connection) voids the index until it is rebuilt.
