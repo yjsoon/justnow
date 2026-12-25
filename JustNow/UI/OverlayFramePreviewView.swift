@@ -16,6 +16,36 @@ private struct ScaledFrameImageView: View {
     }
 }
 
+/// Orders frame loads so an older frame's render never replaces a newer
+/// load's result, including a newer load that failed.
+struct FramePresentationOrder {
+    private var requested = 0
+    private var presented = 0
+    private var presentedIsPreview = false
+
+    mutating func nextRequest() -> Int {
+        requested += 1
+        return requested
+    }
+
+    /// A newer load wins; within one load, a preview may replace the fallback.
+    func accepts(_ sequence: Int, isPreview: Bool) -> Bool {
+        sequence > presented || (isPreview && sequence == presented && !presentedIsPreview)
+    }
+
+    mutating func markPresented(_ sequence: Int, isPreview: Bool) {
+        presented = sequence
+        presentedIsPreview = isPreview
+    }
+
+    /// The failure state now owns the view, so nothing older or from the
+    /// same load may draw over it.
+    mutating func markFailed(_ sequence: Int) {
+        presented = max(presented, sequence)
+        presentedIsPreview = true
+    }
+}
+
 struct FramePreviewView: View {
     let frame: StoredFrame
     let viewModel: OverlayViewModel
@@ -35,10 +65,7 @@ struct FramePreviewView: View {
     @State private var loadFailed = false
     @State private var searchTextLayout: SearchTextLayout?
     @State private var loadOverlayTask: Task<Void, Never>?
-    /// Orders loads so an older frame's render never replaces a newer one.
-    @State private var requestSequence = 0
-    @State private var presentedSequence = 0
-    @State private var presentedIsPreview = false
+    @State private var presentationOrder = FramePresentationOrder()
 
     private let loadIndicatorDelay: Duration = .milliseconds(140)
     /// Past this, today's lazily decoded full image stands in until the
@@ -156,8 +183,7 @@ struct FramePreviewView: View {
                 }
             }
 
-            requestSequence += 1
-            let sequence = requestSequence
+            let sequence = presentationOrder.nextRequest()
             let buffer = frameBuffer
             let frame = frame
             let size = fittingPixelSize
@@ -167,7 +193,7 @@ struct FramePreviewView: View {
             // instead of holding. Cancelling drops a render that hasn't started.
             let previewTask = Task { @MainActor in
                 let preview = try await buffer.getPreviewImage(for: frame, fittingPixelSize: size)
-                if sequence > presentedSequence || (sequence == presentedSequence && !presentedIsPreview) {
+                if presentationOrder.accepts(sequence, isPreview: true) {
                     present(preview, for: frame, sequence: sequence, isPreview: true)
                 }
             }
@@ -175,7 +201,7 @@ struct FramePreviewView: View {
             let fallbackTask = Task { @MainActor in
                 try await Task.sleep(for: fallbackDelay)
                 let source = try await buffer.getFullImage(for: frame)
-                guard !Task.isCancelled, sequence > presentedSequence else { return }
+                guard !Task.isCancelled, presentationOrder.accepts(sequence, isPreview: false) else { return }
                 present(source, for: frame, sequence: sequence, isPreview: false)
                 fullImage = source
             }
@@ -199,11 +225,12 @@ struct FramePreviewView: View {
                     : nil
                 guard !Task.isCancelled else { return }
                 if let source {
-                    if sequence > presentedSequence {
+                    if presentationOrder.accepts(sequence, isPreview: false) {
                         present(source, for: frame, sequence: sequence, isPreview: false)
                     }
                     if loadedFrameID == frame.id { fullImage = source }
                 } else {
+                    presentationOrder.markFailed(sequence)
                     image = nil
                     fullImage = nil
                     loadedFrameID = nil
@@ -247,8 +274,7 @@ struct FramePreviewView: View {
     }
 
     private func present(_ loadedImage: CGImage, for frame: StoredFrame, sequence: Int, isPreview: Bool) {
-        presentedSequence = sequence
-        presentedIsPreview = isPreview
+        presentationOrder.markPresented(sequence, isPreview: isPreview)
         image = loadedImage
         if loadedFrameID != frame.id {
             fullImage = nil

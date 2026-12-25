@@ -483,6 +483,42 @@ final class OverlayTimelineTests: XCTestCase {
         await fulfillment(of: [invalidated], timeout: 0.05)
     }
 
+    func testFramePresentationOrderKeepsFailedNewerLoadOverLateOlderRender() {
+        var order = FramePresentationOrder()
+        let first = order.nextRequest()
+        order.markPresented(first, isPreview: false)
+        let second = order.nextRequest()
+        let third = order.nextRequest()
+        XCTAssertTrue(order.accepts(first, isPreview: true), "A preview may replace its own fallback")
+
+        // The third frame fails while the second is still rendering.
+        order.markFailed(third)
+        XCTAssertFalse(order.accepts(second, isPreview: true))
+        XCTAssertFalse(order.accepts(second, isPreview: false))
+        XCTAssertFalse(order.accepts(third, isPreview: true))
+        XCTAssertTrue(order.accepts(order.nextRequest(), isPreview: true))
+    }
+
+    func testPresentedFrameIgnoresLateLoadWhileSearchShowsNoResults() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        let entries = [
+            makeEntry(start: now.addingTimeInterval(-10), end: now.addingTimeInterval(-9)),
+            makeEntry(start: now.addingTimeInterval(-2), end: now.addingTimeInterval(-1))
+        ]
+        let viewModel = try await makeViewModel(entries: entries, referenceDate: now)
+        viewModel.isSearching = true
+        viewModel.searchQuery = "absent"
+        viewModel.searchResults = []
+        XCTAssertEqual(viewModel.displayedFrameCount, 0)
+
+        viewModel.setPresentedFrame(entries[1].frame)
+        XCTAssertNil(viewModel.presentedFrame)
+
+        viewModel.clearSearch()
+        viewModel.setPresentedFrame(entries[1].frame)
+        XCTAssertEqual(viewModel.presentedFrame?.id, entries[1].frame.id)
+    }
+
     func testTimelineDecorationRebuildsWhenSwitchingDisplayAndReferenceDate() async throws {
         let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
         let displayA = DisplayInfo(id: UUID(), displayID: 1, name: "A")

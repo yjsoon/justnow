@@ -7,6 +7,7 @@ All notable changes to JustNow will be documented in this file.
 ### Changed
 - Show search results faster with a long history. Typing a word into search now takes about a tenth of the time it did, and a search for a whole word finishes in a few thousandths of a second even with 100,000 saved frames. Results are the same as before.
 - Add a Faster search option under Storage in Settings > Capture. It shows results for the first one or two letters of a search several times sooner with a long history, and uses about a quarter more disk space for search data. It is off by default. Search keeps working while JustNow prepares it in the background, and turning it off frees the space.
+- Scrub through rewind smoothly with large or high-resolution screens. Moving to another moment now takes about 2 thousandths of a second instead of up to a tenth of a second on a 5K display, and rewind uses less memory while you scrub.
 
 ## [1.5.10] - 2026-12-03
 

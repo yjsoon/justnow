@@ -740,12 +740,15 @@ class FrameBuffer {
         }
         cachedPreviewFrameIDs.formIntersection(keep)
 
+        // Pressure, prune or clear bumps the generation; refilling the cache
+        // after that would undo the invalidation.
+        let generation = decodedCacheGeneration
         var prefetchedBytes = 0
         for frame in frames {
-            guard !Task.isCancelled else { return }
-            guard let preview = try? await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize) else {
-                continue
-            }
+            guard !Task.isCancelled, generation == decodedCacheGeneration else { return }
+            let preview = try? await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize)
+            guard generation == decodedCacheGeneration else { return }
+            guard let preview else { continue }
             prefetchedBytes += preview.byteCost
             if prefetchedBytes + 2 * preview.byteCost > Self.previewImageCacheByteBudget { return }
         }

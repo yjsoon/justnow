@@ -993,6 +993,8 @@ class OverlayViewModel {
     }
 
     func setPresentedFrame(_ frame: StoredFrame?) {
+        // A late load must not restore a backdrop once search shows nothing.
+        guard frame == nil || !displayedEntries.isEmpty else { return }
         guard presentedFrame?.id != frame?.id else { return }
         presentedFrame = frame
     }

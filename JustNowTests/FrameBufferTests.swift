@@ -196,6 +196,42 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(requests, [frame.id, frame.id])
     }
 
+    func testCriticalPressureStopsPrefetchFromRefillingCache() async throws {
+        let image = try makeStructuredImage(seed: 906)
+        let frames = (0..<3).map { index in
+            StoredFrame(
+                id: UUID(),
+                timestamp: Date(timeIntervalSince1970: TimeInterval(index)),
+                hash: UInt64(906 + index),
+                displayID: nil,
+                displayName: nil
+            )
+        }
+        let repository = FrameRepositoryProbe(
+            frames: frames,
+            image: image,
+            exportedURL: directory.appendingPathComponent("export.jpg"),
+            suspendFirstFullImage: true
+        )
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository
+        )
+
+        let prefetch = Task {
+            await buffer.prefetchPreviewImages(for: frames, keeping: nil, fittingPixelSize: previewBounds)
+        }
+        await repository.waitForFullImageInvocation()
+        _ = await buffer.respondToMemoryPressure(.critical)
+        await repository.resumeSuspendedFullImage()
+        await prefetch.value
+
+        let requests = await repository.fullImageRequests()
+        XCTAssertEqual(requests, [frames[0].id], "Prefetch must stop once pressure invalidates the cache")
+    }
+
     func testSuspendedPressureEffectsReturningAfterSuccessfulClearAreDiscarded() async throws {
         let image = try makeStructuredImage(seed: 902)
         let staleEntry = makeTimelineEntry(at: Date(), hash: 902)
