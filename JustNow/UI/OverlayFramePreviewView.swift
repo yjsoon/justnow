@@ -16,12 +16,6 @@ private struct ScaledFrameImageView: View {
     }
 }
 
-nonisolated private enum FrameImageLoad: Sendable {
-    case preview(CGImage)
-    /// The preview was late; draw the source image as before previews existed.
-    case fallback(CGImage)
-}
-
 struct FramePreviewView: View {
     let frame: StoredFrame
     let viewModel: OverlayViewModel
@@ -41,6 +35,10 @@ struct FramePreviewView: View {
     @State private var loadFailed = false
     @State private var searchTextLayout: SearchTextLayout?
     @State private var loadOverlayTask: Task<Void, Never>?
+    /// Orders loads so an older frame's render never replaces a newer one.
+    @State private var requestSequence = 0
+    @State private var presentedSequence = 0
+    @State private var presentedIsPreview = false
 
     private let loadIndicatorDelay: Duration = .milliseconds(140)
     /// Past this, today's lazily decoded full image stands in until the
@@ -143,7 +141,6 @@ struct FramePreviewView: View {
             isLoading = true
             showsDeferredLoadOverlay = false
             loadFailed = false
-            searchTextLayout = nil
             textGrabBannerState = .hint
 
             if image != nil {
@@ -158,46 +155,51 @@ struct FramePreviewView: View {
                 }
             }
 
-            do {
-                let buffer = frameBuffer
-                let frame = frame
-                let size = fittingPixelSize
-                let fallbackDelay = previewFallbackDelay
-                try await withThrowingTaskGroup(of: FrameImageLoad.self) { group in
-                    group.addTask {
-                        .preview(try await buffer.getPreviewImage(for: frame, fittingPixelSize: size))
-                    }
-                    group.addTask {
-                        try await Task.sleep(for: fallbackDelay)
-                        return .fallback(try await buffer.getFullImage(for: frame))
-                    }
-                    while let load = try await group.next() {
-                        guard !Task.isCancelled else { return }
-                        switch load {
-                        case .preview(let preview):
-                            group.cancelAll()
-                            present(preview)
-                            return
-                        case .fallback(let source):
-                            present(source)
-                            fullImage = source
-                        }
-                    }
+            requestSequence += 1
+            let sequence = requestSequence
+            let buffer = frameBuffer
+            let frame = frame
+            let size = fittingPixelSize
+            let fallbackDelay = previewFallbackDelay
+            // Unstructured, so a render already under way still lands after the
+            // selection moves on: a fast scrub shows the newest finished frame
+            // instead of holding. Cancelling drops a render that hasn't started.
+            let previewTask = Task { @MainActor in
+                let preview = try await buffer.getPreviewImage(for: frame, fittingPixelSize: size)
+                if sequence > presentedSequence || (sequence == presentedSequence && !presentedIsPreview) {
+                    present(preview, for: frame, sequence: sequence, isPreview: true)
                 }
-            } catch is CancellationError {
+            }
+            // A late preview falls back to drawing the lazily decoded source.
+            let fallbackTask = Task { @MainActor in
+                try await Task.sleep(for: fallbackDelay)
+                let source = try await buffer.getFullImage(for: frame)
+                guard !Task.isCancelled, sequence > presentedSequence else { return }
+                present(source, for: frame, sequence: sequence, isPreview: false)
+                fullImage = source
+            }
+            let result = await withTaskCancellationHandler {
+                await previewTask.result
+            } onCancel: {
+                previewTask.cancel()
+                fallbackTask.cancel()
+            }
+            fallbackTask.cancel()
+            // A cancelled load resumes only after its render ends, by which time
+            // the next load owns the timer and the shared state.
+            guard !Task.isCancelled else { return }
+            if case .failure(let error) = result {
                 loadOverlayTask?.cancel()
                 loadOverlayTask = nil
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                loadOverlayTask?.cancel()
-                loadOverlayTask = nil
+                guard !(error is CancellationError) else { return }
                 image = nil
                 fullImage = nil
                 loadedFrameID = nil
                 loadFailed = true
                 viewModel.setPresentedFrame(nil)
             }
+            loadOverlayTask?.cancel()
+            loadOverlayTask = nil
 
             guard !Task.isCancelled else { return }
             isLoading = false
@@ -221,9 +223,9 @@ struct FramePreviewView: View {
         }
     }
 
-    private func present(_ loadedImage: CGImage) {
-        loadOverlayTask?.cancel()
-        loadOverlayTask = nil
+    private func present(_ loadedImage: CGImage, for frame: StoredFrame, sequence: Int, isPreview: Bool) {
+        presentedSequence = sequence
+        presentedIsPreview = isPreview
         image = loadedImage
         if loadedFrameID != frame.id {
             fullImage = nil

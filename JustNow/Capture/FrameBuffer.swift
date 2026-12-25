@@ -257,16 +257,32 @@ class FrameBuffer {
     /// Overlay previews: frames decoded off the main thread at the size the
     /// overlay draws them.
     private let previewImageCache = NSCache<NSUUID, FramePreviewImage>()
-    private var inFlightPreviewLoads: [UUID: PreviewImageLoad] = [:]
+    private var inFlightPreviewLoads: [PreviewLoadKey: PreviewImageLoad] = [:]
     /// Frames this buffer put in `previewImageCache`, so prefetch can evict
     /// the ones it no longer needs. NSCache may already have dropped some.
     private var cachedPreviewFrameIDs: Set<UUID> = []
+    /// The size the overlay last asked for. The cache holds one preview per
+    /// frame, so a render for an older size must not replace a current one.
+    private var latestPreviewFittingPixelSize: CGSize?
     private let previewRenderLimiter = PreviewRenderLimiter(limit: 2)
     private var decodedCacheGeneration = 0
 
+    /// Loads are shared per frame and size; a load for another size runs
+    /// and cancels independently.
+    private struct PreviewLoadKey: Hashable {
+        let frameID: UUID
+        let width: Int
+        let height: Int
+
+        init(frameID: UUID, fittingPixelSize: CGSize) {
+            self.frameID = frameID
+            width = Int(fittingPixelSize.width)
+            height = Int(fittingPixelSize.height)
+        }
+    }
+
     private struct PreviewImageLoad {
         let id: UUID
-        let fittingPixelSize: CGSize
         let task: Task<FramePreviewImage, Error>
         /// Callers still awaiting `task`; the last one to cancel cancels it.
         var waiters: Int
@@ -1261,15 +1277,17 @@ class FrameBuffer {
     ) async throws -> FramePreviewImage {
         let frameID = frame.id
         let key = frameID as NSUUID
+        latestPreviewFittingPixelSize = fittingPixelSize
         if let cached = previewImageCache.object(forKey: key), cached.fittingPixelSize == fittingPixelSize {
             return cached
         }
 
         let generation = decodedCacheGeneration
+        let loadKey = PreviewLoadKey(frameID: frameID, fittingPixelSize: fittingPixelSize)
         let load: PreviewImageLoad
-        if let inFlight = inFlightPreviewLoads[frame.id], inFlight.fittingPixelSize == fittingPixelSize {
+        if let inFlight = inFlightPreviewLoads[loadKey] {
             load = inFlight
-            inFlightPreviewLoads[frame.id]?.waiters += 1
+            inFlightPreviewLoads[loadKey]?.waiters += 1
         } else {
             let repository = frameRepository
             let limiter = previewRenderLimiter
@@ -1285,8 +1303,8 @@ class FrameBuffer {
                 guard let preview else { throw CancellationError() }
                 return preview
             }
-            load = PreviewImageLoad(id: UUID(), fittingPixelSize: fittingPixelSize, task: task, waiters: 1)
-            inFlightPreviewLoads[frame.id] = load
+            load = PreviewImageLoad(id: UUID(), task: task, waiters: 1)
+            inFlightPreviewLoads[loadKey] = load
         }
 
         let loadID = load.id
@@ -1296,15 +1314,19 @@ class FrameBuffer {
             result = .success(try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: {
-                Task { @MainActor in self.abandonPreviewLoad(frameID: frameID, loadID: loadID) }
+                Task { @MainActor in self.abandonPreviewLoad(key: loadKey, loadID: loadID) }
             })
         } catch {
             result = .failure(error)
         }
 
-        if generation == decodedCacheGeneration, inFlightPreviewLoads[frame.id]?.id == loadID {
-            inFlightPreviewLoads.removeValue(forKey: frame.id)
-            if case .success(let preview) = result, frameLookup[frame.id] != nil {
+        if generation == decodedCacheGeneration {
+            if inFlightPreviewLoads[loadKey]?.id == loadID {
+                inFlightPreviewLoads.removeValue(forKey: loadKey)
+            }
+            // A render that finished after its callers moved on is still cached.
+            if case .success(let preview) = result, frameLookup[frame.id] != nil,
+               fittingPixelSize == latestPreviewFittingPixelSize {
                 previewImageCache.setObject(preview, forKey: key, cost: preview.byteCost)
                 cachedPreviewFrameIDs.insert(frameID)
             }
@@ -1316,16 +1338,17 @@ class FrameBuffer {
         return try result.get()
     }
 
-    /// A caller stopped waiting. Cancel the render once nobody waits for it,
-    /// so scrubbing past a frame does not leave its decode running.
-    private func abandonPreviewLoad(frameID: UUID, loadID: UUID) {
-        guard var load = inFlightPreviewLoads[frameID], load.id == loadID else { return }
+    /// A caller stopped waiting. Once nobody waits, cancel the load: a render
+    /// that has not started never starts, and one under way finishes and is
+    /// cached for the caller's own late result.
+    private func abandonPreviewLoad(key: PreviewLoadKey, loadID: UUID) {
+        guard var load = inFlightPreviewLoads[key], load.id == loadID else { return }
         load.waiters -= 1
         if load.waiters > 0 {
-            inFlightPreviewLoads[frameID] = load
+            inFlightPreviewLoads[key] = load
         } else {
             load.task.cancel()
-            inFlightPreviewLoads.removeValue(forKey: frameID)
+            inFlightPreviewLoads.removeValue(forKey: key)
         }
     }
 

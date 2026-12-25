@@ -93,11 +93,20 @@ nonisolated enum ImageEncoder {
         return data as Data
     }
 
-    /// Decode JPEG data to CGImage.
+    /// ImageIO's hardware JPEG decoder leaves each decoded frame in a surface
+    /// that macOS reclaims lazily, so scrubbing through 5K frames held over
+    /// 1 GB of freed surfaces. Software decode frees as it goes at about the
+    /// same speed. This key is undocumented; where it is ignored, ImageIO
+    /// keeps its default decoder.
+    private static let decodeOptions = [
+        "kCGImageSourceUseHardwareAcceleration" as CFString: false
+    ] as CFDictionary
+
+    /// Decode JPEG data to CGImage. The image decodes lazily when first drawn.
     static func cgImage(from jpegData: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
             return nil
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateImageAtIndex(source, 0, decodeOptions)
     }
 }
