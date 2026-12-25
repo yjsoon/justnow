@@ -1386,8 +1386,12 @@ actor FrameStore {
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: []
         ).filter { url in
+            // The listing prefetched these, so no second `lstat` per file.
+            // Like `lstat`, they describe a symlink itself, not its target.
             guard url.lastPathComponent != markerURL.lastPathComponent,
-                  FrameStoreFile.isRegularFile(at: url) else {
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
                 return false
             }
             return true

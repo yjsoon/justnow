@@ -52,8 +52,10 @@ nonisolated struct SafePayloadFilename: RawRepresentable, Hashable, Codable, Sen
 }
 
 extension URL {
+    /// Payloads are files, and saying so skips the `lstat` Foundation would
+    /// otherwise run on every path to decide whether to add a trailing slash.
     nonisolated func appendingPathComponent(_ filename: SafePayloadFilename) -> URL {
-        appendingPathComponent(filename.rawValue)
+        appendingPathComponent(filename.rawValue, isDirectory: false)
     }
 }
 
