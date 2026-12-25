@@ -140,6 +140,158 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(reopenedShared, [kept, replacement, external])
     }
 
+    // MARK: Prefix index
+
+    /// 1,100 frames span several build batches; even frames read
+    /// "kappa lambda", odd frames "kilo lima".
+    private func seedPrefixFrames(in cache: TextCache) async -> (even: Set<UUID>, odd: Set<UUID>) {
+        var even = Set<UUID>()
+        var odd = Set<UUID>()
+        for index in 0..<1_100 {
+            let id = UUID()
+            if index.isMultiple(of: 2) {
+                even.insert(id)
+                await cache.setText("kappa lambda", for: id)
+            } else {
+                odd.insert(id)
+                await cache.setText("kilo lima", for: id)
+            }
+        }
+        return (even, odd)
+    }
+
+    private func assertPrefixQueries(
+        _ cache: TextCache, even: Set<UUID>, odd: Set<UUID>, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let k = try await cache.searchFrameIDs(matching: "k")
+        let ka = try await cache.searchFrameIDs(matching: "ka")
+        let li = try await cache.searchFrameIDs(matching: "li")
+        let twoTokens = try await cache.searchFrameIDs(matching: "ka la")
+        let mixed = try await cache.searchFrameIDs(matching: "ka li")
+        XCTAssertEqual(k, even.union(odd), file: file, line: line)
+        XCTAssertEqual(ka, even, file: file, line: line)
+        XCTAssertEqual(li, odd, file: file, line: line)
+        XCTAssertEqual(twoTokens, even, file: file, line: line)
+        XCTAssertTrue(mixed.isEmpty, file: file, line: line)
+    }
+
+    func testPrefixIndexBuildsForExistingStoreThenServesIdenticalResults() async throws {
+        let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
+
+        let cache = TextCache(directory: directory)
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let searchesBefore = await cache.prefixIndexSearchCountForTesting()
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let searchesAfter = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesAfter - searchesBefore, 5, "Every query must use the verified prefix index")
+    }
+
+    func testPrefixIndexStaysInStepWithOverwriteRemoveReuseAndClear() async throws {
+        let cache = TextCache(directory: directory)
+        var (even, odd) = await seedPrefixFrames(in: cache)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        let overwritten = try XCTUnwrap(even.first)
+        await cache.setText("zulu", for: overwritten)
+        even.remove(overwritten)
+        let removed = try XCTUnwrap(odd.first)
+        await cache.removeText(for: removed)
+        odd.remove(removed)
+        // The newest row's rowid is reused by the next insert.
+        let newest = UUID()
+        await cache.setText("kappa lambda", for: newest)
+        await cache.removeText(for: newest)
+        let reused = UUID()
+        await cache.setText("kilo lima", for: reused)
+        odd.insert(reused)
+
+        let searchesBeforeWrites = await cache.prefixIndexSearchCountForTesting()
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let zulu = try await cache.searchFrameIDs(matching: "zu")
+        let searchesAfterWrites = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(zulu, [overwritten])
+        XCTAssertEqual(searchesAfterWrites - searchesBeforeWrites, 6, "The app's own writes must not void the index")
+
+        try await cache.clear()
+        let cleared = try await cache.searchFrameIDs(matching: "k")
+        XCTAssertTrue(cleared.isEmpty)
+        let afterClear = UUID()
+        await cache.setText("kappa", for: afterClear)
+        let searchesBefore = await cache.prefixIndexSearchCountForTesting()
+        let found = try await cache.searchFrameIDs(matching: "ka")
+        let searchesAfter = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(found, [afterClear])
+        XCTAssertEqual(searchesAfter - searchesBefore, 1)
+    }
+
+    /// A build killed between batches resumes from its committed progress,
+    /// and a text write that bypasses TextCache (an older app version, or
+    /// another connection) voids the index until it is rebuilt.
+    func testPrefixIndexResumesInterruptedBuildAndRebuildsAfterOutsideWrite() async throws {
+        let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
+        let ready = await TextCache(directory: directory).waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(connection, """
+            UPDATE frame_text_prefix_state SET built_through = 400, complete = 0;
+            DELETE FROM frame_text_prefix_fts WHERE rowid > 400;
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+        let resumed = TextCache(directory: directory)
+        try await assertPrefixQueries(resumed, even: even, odd: odd)
+        let resumedReady = await resumed.waitForPrefixIndexForTesting()
+        XCTAssertTrue(resumedReady)
+        try await assertPrefixQueries(resumed, even: even, odd: odd)
+
+        let outside = UUID()
+        let writer = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(writer, """
+            INSERT INTO frame_text(frame_id, timestamp, text) VALUES ('\(outside.uuidString)', 0, 'kappa');
+            INSERT INTO frame_text_fts(frame_id, text) VALUES ('\(outside.uuidString)', 'kappa');
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(writer)
+        let withOutside = try await resumed.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(withOutside, even.union([outside]))
+        let rebuilt = await resumed.waitForPrefixIndexForTesting()
+        XCTAssertTrue(rebuilt)
+        let searchesBefore = await resumed.prefixIndexSearchCountForTesting()
+        let rebuiltHits = try await resumed.searchFrameIDs(matching: "ka")
+        let searchesAfter = await resumed.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(rebuiltHits, even.union([outside]))
+        XCTAssertEqual(searchesAfter - searchesBefore, 1)
+    }
+
+    func testDisablingPrefixIndexRemovesItsTablesAndTriggers() async throws {
+        let cache = TextCache(directory: directory)
+        let frameID = UUID()
+        await cache.setText("kappa", for: frameID)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        let disabled = TextCache(directory: directory, usesPrefixIndex: false)
+        var remaining = -1
+        for _ in 0..<100 {
+            let connection = try openTestDatabase(flags: SQLITE_OPEN_READONLY)
+            var statement: OpaquePointer?
+            sqlite3_prepare_v2(connection, "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'frame_text_prefix%';", -1, &statement, nil)
+            if sqlite3_step(statement) == SQLITE_ROW { remaining = Int(sqlite3_column_int(statement, 0)) }
+            sqlite3_finalize(statement)
+            sqlite3_close(connection)
+            if remaining == 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(remaining, 0)
+        let hits = try await disabled.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(hits, [frameID])
+        await disabled.setText("kilo", for: UUID())
+        let count = await disabled.count
+        XCTAssertEqual(count, 2)
+    }
+
     func testSearchSinceExcludesOlderFrames() async throws {
         let cache = TextCache(directory: directory)
         let oldest = UUID()
