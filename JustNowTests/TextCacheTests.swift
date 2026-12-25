@@ -178,7 +178,7 @@ final class TextCacheTests: XCTestCase {
     func testPrefixIndexBuildsForExistingStoreThenServesIdenticalResults() async throws {
         let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
 
-        let cache = TextCache(directory: directory)
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
         try await assertPrefixQueries(cache, even: even, odd: odd)
         let ready = await cache.waitForPrefixIndexForTesting()
         XCTAssertTrue(ready)
@@ -189,7 +189,7 @@ final class TextCacheTests: XCTestCase {
     }
 
     func testPrefixIndexStaysInStepWithOverwriteRemoveReuseAndClear() async throws {
-        let cache = TextCache(directory: directory)
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
         var (even, odd) = await seedPrefixFrames(in: cache)
         let ready = await cache.waitForPrefixIndexForTesting()
         XCTAssertTrue(ready)
@@ -231,7 +231,7 @@ final class TextCacheTests: XCTestCase {
     /// would resolve an overwritten frame's hits to a rowid that is gone.
     func testPrefixIndexIsRebuiltAfterFTSRepair() async throws {
         let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
-        let cache = TextCache(directory: directory)
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
         let ready = await cache.waitForPrefixIndexForTesting()
         XCTAssertTrue(ready)
         let overwritten = try XCTUnwrap(even.first)
@@ -246,7 +246,7 @@ final class TextCacheTests: XCTestCase {
         ), SQLITE_OK)
         sqlite3_close(connection)
 
-        let repaired = TextCache(directory: directory)
+        let repaired = TextCache(directory: directory, usesPrefixIndex: true)
         let hitsAfterRepair = try await repaired.searchFrameIDs(matching: "om")
         XCTAssertEqual(hitsAfterRepair, [overwritten])
         let rebuilt = await repaired.waitForPrefixIndexForTesting()
@@ -263,7 +263,7 @@ final class TextCacheTests: XCTestCase {
     /// another connection) voids the index until it is rebuilt.
     func testPrefixIndexResumesInterruptedBuildAndRebuildsAfterOutsideWrite() async throws {
         let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
-        let ready = await TextCache(directory: directory).waitForPrefixIndexForTesting()
+        let ready = await TextCache(directory: directory, usesPrefixIndex: true).waitForPrefixIndexForTesting()
         XCTAssertTrue(ready)
 
         let connection = try openTestDatabase()
@@ -272,7 +272,7 @@ final class TextCacheTests: XCTestCase {
             DELETE FROM frame_text_prefix_fts WHERE rowid > 400;
             """, nil, nil, nil), SQLITE_OK)
         sqlite3_close(connection)
-        let resumed = TextCache(directory: directory)
+        let resumed = TextCache(directory: directory, usesPrefixIndex: true)
         try await assertPrefixQueries(resumed, even: even, odd: odd)
         let resumedReady = await resumed.waitForPrefixIndexForTesting()
         XCTAssertTrue(resumedReady)
@@ -296,8 +296,170 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(searchesAfter - searchesBefore, 1)
     }
 
-    func testDisablingPrefixIndexRemovesItsTablesAndTriggers() async throws {
+    /// Tables, triggers and shadow tables that belong to the prefix index.
+    private func prefixSchemaObjectCount() throws -> Int {
+        let connection = try openTestDatabase(flags: SQLITE_OPEN_READONLY)
+        defer { sqlite3_close(connection) }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        sqlite3_prepare_v2(connection, "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'frame_text_prefix%';", -1, &statement, nil)
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int(statement, 0)) : -1
+    }
+
+    /// Main file size once the write-ahead log is folded back in.
+    private func checkpointedDatabaseSize() throws -> Int {
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(connection, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+        return try XCTUnwrap(FileManager.default.attributesOfItem(atPath: databaseURL.path)[.size] as? Int)
+    }
+
+    /// The Faster search setting is off by default: no index, no triggers.
+    /// Turning it on builds the index in the background while the existing
+    /// search serves; turning it off removes everything and shrinks the file.
+    func testFasterSearchSettingBuildsThenRemovesIndexAndReclaimsSpace() async throws {
         let cache = TextCache(directory: directory)
+        let (even, odd) = await seedPrefixFrames(in: cache)
+        XCTAssertEqual(try prefixSchemaObjectCount(), 0)
+
+        await cache.setPrefixIndexEnabled(true)
+        XCTAssertGreaterThan(try prefixSchemaObjectCount(), 0)
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let searchesBefore = await cache.prefixIndexSearchCountForTesting()
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let searchesWithIndex = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesWithIndex - searchesBefore, 5)
+        let sizeWithIndex = try checkpointedDatabaseSize()
+
+        await cache.setPrefixIndexEnabled(false)
+        XCTAssertEqual(try prefixSchemaObjectCount(), 0)
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let searchesAfterOff = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesAfterOff, searchesWithIndex, "Search must fall back as soon as the setting is off")
+        let sizeWithoutIndex = try checkpointedDatabaseSize()
+        XCTAssertLessThan(sizeWithoutIndex, sizeWithIndex)
+        let added = UUID()
+        await cache.setText("kappa", for: added)
+        let hits = try await cache.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(hits, even.union([added]))
+    }
+
+    /// Flipping the setting while a build is pending or running must leave
+    /// either no index or a verified one, never a half-built one in use.
+    func testFasterSearchSettingFlippedDuringBuild() async throws {
+        let cache = TextCache(directory: directory)
+        let (even, odd) = await seedPrefixFrames(in: cache)
+
+        await cache.setPrefixIndexEnabled(true)
+        await cache.setPrefixIndexEnabled(false)
+        XCTAssertEqual(try prefixSchemaObjectCount(), 0)
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let searchesWhileOff = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesWhileOff, 0)
+
+        await cache.setPrefixIndexEnabled(true)
+        await cache.setPrefixIndexEnabled(false)
+        await cache.setPrefixIndexEnabled(true)
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let searchesBefore = await cache.prefixIndexSearchCountForTesting()
+        try await assertPrefixQueries(cache, even: even, odd: odd)
+        let searchesAfter = await cache.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesAfter - searchesBefore, 5)
+    }
+
+    /// Builds a fresh verified index, then damages it from outside the app.
+    private func damagePrefixIndex(_ cache: TextCache, with damage: String) async throws {
+        await cache.setPrefixIndexEnabled(false)
+        await cache.setPrefixIndexEnabled(true)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(connection, damage, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+    }
+
+    /// The index shares the OCR write, prune and Clear transactions, so a
+    /// damaged one must be removed rather than roll back the real data.
+    private func assertDamagedPrefixIndexNeverBlocksData(
+        _ damage: String, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
+        let kept = UUID()
+        let stale = UUID()
+        await cache.setText("kappa", for: kept)
+        await cache.setText("kilo", for: stale)
+
+        try await damagePrefixIndex(cache, with: damage)
+        let searched = try await cache.searchFrameIDs(matching: "k")
+        XCTAssertEqual(searched, [kept, stale], "search", file: file, line: line)
+
+        try await damagePrefixIndex(cache, with: damage)
+        let added = UUID()
+        await cache.setText("kappa", for: added)
+        let written = try await cache.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(written, [kept, added], "OCR write", file: file, line: line)
+        XCTAssertEqual(try prefixSchemaObjectCount(), 0, file: file, line: line)
+
+        try await damagePrefixIndex(cache, with: damage)
+        await cache.prune(keepingFrameIDs: [kept, added])
+        let pruned = try await cache.searchFrameIDs(matching: "k")
+        XCTAssertEqual(pruned, [kept, added], "prune", file: file, line: line)
+
+        try await damagePrefixIndex(cache, with: damage)
+        try await cache.clear()
+        let cleared = await cache.count
+        XCTAssertEqual(cleared, 0, "Clear", file: file, line: line)
+
+        // A store left damaged opens and accepts writes with either setting.
+        try await damagePrefixIndex(cache, with: damage)
+        for usesPrefixIndex in [false, true] {
+            let reopened = TextCache(directory: directory, usesPrefixIndex: usesPrefixIndex)
+            let frame = UUID()
+            await reopened.setText("lima", for: frame)
+            let hits = try await reopened.searchFrameIDs(matching: "li")
+            XCTAssertTrue(hits.contains(frame), "reopen usesPrefixIndex=\(usesPrefixIndex)", file: file, line: line)
+        }
+    }
+
+    /// Another connection can delete a frame and give its FTS rowid to a new
+    /// one; the cached rowid map must not resolve the hit to the old frame.
+    func testSearchReloadsRowIDMapAfterOutsideWrite() async throws {
+        let cache = TextCache(directory: directory)
+        let original = UUID()
+        await cache.setText("kappa", for: original)
+        let before = try await cache.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(before, [original])
+
+        let replacement = UUID()
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(connection, """
+            DELETE FROM frame_text_fts WHERE frame_id = '\(original.uuidString)';
+            DELETE FROM frame_text WHERE frame_id = '\(original.uuidString)';
+            INSERT INTO frame_text(frame_id, timestamp, text) VALUES ('\(replacement.uuidString)', 0, 'zulu');
+            INSERT INTO frame_text_fts(frame_id, text) VALUES ('\(replacement.uuidString)', 'zulu');
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+
+        let after = try await cache.searchFrameIDs(matching: "zu")
+        XCTAssertEqual(after, [replacement])
+    }
+
+    func testMissingPrefixIndexTableNeverBlocksData() async throws {
+        try await assertDamagedPrefixIndexNeverBlocksData("DROP TABLE frame_text_prefix_fts;")
+    }
+
+    func testMissingPrefixIndexStateNeverBlocksData() async throws {
+        try await assertDamagedPrefixIndexNeverBlocksData("DROP TABLE frame_text_prefix_state;")
+    }
+
+    /// Relaunching with the setting off removes an index left from an
+    /// earlier launch with it on.
+    func testDisablingPrefixIndexRemovesItsTablesAndTriggers() async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
         let frameID = UUID()
         await cache.setText("kappa", for: frameID)
         let ready = await cache.waitForPrefixIndexForTesting()
@@ -306,12 +468,7 @@ final class TextCacheTests: XCTestCase {
         let disabled = TextCache(directory: directory, usesPrefixIndex: false)
         var remaining = -1
         for _ in 0..<100 {
-            let connection = try openTestDatabase(flags: SQLITE_OPEN_READONLY)
-            var statement: OpaquePointer?
-            sqlite3_prepare_v2(connection, "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'frame_text_prefix%';", -1, &statement, nil)
-            if sqlite3_step(statement) == SQLITE_ROW { remaining = Int(sqlite3_column_int(statement, 0)) }
-            sqlite3_finalize(statement)
-            sqlite3_close(connection)
+            remaining = try prefixSchemaObjectCount()
             if remaining == 0 { break }
             try await Task.sleep(for: .milliseconds(20))
         }

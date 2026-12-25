@@ -109,13 +109,18 @@ actor TextCache {
     /// write commits; a hit missing from the map is read from SQLite instead.
     private var frameIDsByFTSRowID: [Int64: UUID] = [:]
     private var ftsRowIDsByFrameID: [UUID: Int64] = [:]
-    /// Whether this store keeps the prefix index (`frame_text_prefix_fts`).
-    /// False when the feature is off or SQLite cannot create the table.
-    private let usesPrefixIndex: Bool
+    /// `PRAGMA data_version` when the map was loaded. It changes only when
+    /// another connection commits, which can move rowids under the map.
+    private var ftsMapDataVersion: Int64?
+    /// The Faster search setting: whether this store should keep the prefix
+    /// index (`frame_text_prefix_fts`). `hasPrefixIndex` is false when the
+    /// setting is off or SQLite cannot create the table.
+    private var usesPrefixIndex: Bool
     private var hasPrefixIndex = false
     private var prefixIndexBuild: Task<Void, Never>?
-    /// A failed verification is retried on the next launch, not in a loop.
-    private var prefixIndexVerificationFailed = false
+    /// A failed verification or a broken index is retried on the next
+    /// launch, or when the setting is turned on again, not in a loop.
+    private var prefixIndexUnavailable = false
 
     #if DEBUG
     private var queryProgressHookForTesting: (@Sendable () -> Void)?
@@ -171,8 +176,8 @@ actor TextCache {
     /// `directory` is injectable so tests can run against a temporary
     /// location instead of the live Application Support store.
     /// `usesPrefixIndex: false` drops the prefix index and its triggers from
-    /// an existing store, which is how the feature is removed.
-    init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil, usesPrefixIndex: Bool = true) {
+    /// an existing store and reclaims their space.
+    init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil, usesPrefixIndex: Bool = false) {
         let appDir = directory ?? PrivateStorageProtection.defaultStorageDirectory
         self.databaseURL = appDir.appendingPathComponent("text_cache.sqlite")
         self.legacyCacheURL = appDir.appendingPathComponent("text_cache.json")
@@ -222,7 +227,7 @@ actor TextCache {
     func setText(_ text: String, for frameID: UUID, timestamp: Date = Date()) {
         do {
             var ftsRowID: Int64 = 0
-            try withTransaction {
+            try withDataTransaction {
                 let prefixState = try readPrefixIndexState()
                 // `frame_id` is unindexed in the FTS table, so deleting an
                 // absent entry scans the entire index. The primary table is
@@ -442,6 +447,11 @@ actor TextCache {
         guard db != nil else {
             throw sqliteError(message: "Text cache database is unavailable")
         }
+        if let mapVersion = ftsMapDataVersion, (try? dataVersion()) != mapVersion {
+            // Another connection committed since the map was loaded.
+            loadFTSFrameIDs()
+        }
+
         #if DEBUG
         let cancellation = TextCacheQueryCancellationState(onProgress: queryProgressHookForTesting)
         #else
@@ -490,7 +500,7 @@ actor TextCache {
     /// Clear all cached text
     func clear() throws {
         try clearHook?()
-        try withTransaction {
+        try withDataTransaction {
             try execute("DELETE FROM frame_search_layout;")
             try execute("DELETE FROM frame_text_fts;")
             // FTS5 deletes only add tombstones; the old index segments keep
@@ -620,6 +630,13 @@ actor TextCache {
                 throw sqliteError(message: "Failed to register Unicode text search", on: connection)
             }
             try createSchema(on: connection)
+            // A partial index, such as triggers without their state table,
+            // would fail every frame_text write; remove it before anything runs.
+            let prefixObjects = prefixSchemaObjectCount(on: connection)
+            if prefixObjects > 0, prefixObjects < prefixSchemaNames.count {
+                logger.error("Removing incomplete prefix search index (\(prefixObjects) of \(prefixSchemaNames.count) objects)")
+                dropPrefixSchema(on: connection)
+            }
             if usesPrefixIndex {
                 createPrefixIndexIfPossible(on: connection)
             }
@@ -790,7 +807,7 @@ actor TextCache {
         }
 
         let migrationTimestamp = Date.distantPast.timeIntervalSince1970
-        try withTransaction {
+        try withDataTransaction {
             try withPreparedStatement(
                 """
                 INSERT INTO frame_text (frame_id, timestamp, text)
@@ -832,7 +849,7 @@ actor TextCache {
 
         for chunk in chunked(frameIDs, size: Self.inClauseChunkSize) {
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            try withTransaction {
+            try withDataTransaction {
                 let prefixState = try readPrefixIndexState()
                 let prefixRowIDs = prefixState == nil ? [] : try ftsRowIDs(for: chunk)
                 let deletePrimarySQL = "DELETE FROM frame_text WHERE frame_id IN (\(placeholders));"
@@ -940,6 +957,92 @@ actor TextCache {
         }
     }
 
+    private static let prefixTriggerNames = [
+        "frame_text_prefix_stale_on_insert", "frame_text_prefix_stale_on_update",
+        "frame_text_prefix_stale_on_delete", "frame_text_prefix_empty_on_clear"
+    ]
+    /// Every schema object a working index has, including FTS5's own tables.
+    private static let prefixSchemaNames = prefixTriggerNames + [
+        "frame_text_prefix_state", "frame_text_prefix_fts", "frame_text_prefix_fts_data",
+        "frame_text_prefix_fts_idx", "frame_text_prefix_fts_config", "frame_text_prefix_fts_docsize"
+    ]
+
+    private static func prefixSchemaObjectCount(on db: OpaquePointer) -> Int {
+        let names = prefixSchemaNames.map { "'\($0)'" }.joined(separator: ",")
+        return (try? withPreparedStatement(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN (\(names));", on: db
+        ) { statement in
+            sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+        }) ?? 0
+    }
+
+    private static func prefixSchemaPresent(on db: OpaquePointer) -> Bool {
+        prefixSchemaObjectCount(on: db) > 0
+    }
+
+    /// Drops the index, its state and its triggers in one transaction. When
+    /// a damaged FTS table cannot be dropped, the state and triggers, which
+    /// are what `frame_text` writes run, are dropped in their own transaction
+    /// first. Returns whether nothing that `frame_text` writes run is left.
+    @discardableResult
+    private static func dropPrefixSchema(on db: OpaquePointer) -> Bool {
+        let dropTriggersAndState = prefixTriggerNames.map { "DROP TRIGGER IF EXISTS \($0);" }.joined()
+            + "DROP TABLE IF EXISTS frame_text_prefix_state;"
+        do {
+            try executeInTransaction(dropTriggersAndState + "DROP TABLE IF EXISTS frame_text_prefix_fts;", on: db)
+            return true
+        } catch {
+            logger.error("Failed to remove prefix search index: \(error.localizedDescription)")
+        }
+        do {
+            try executeInTransaction(dropTriggersAndState, on: db)
+        } catch {
+            logger.error("Failed to remove prefix search triggers: \(error.localizedDescription)")
+            return false
+        }
+        do {
+            try executeInTransaction("DROP TABLE IF EXISTS frame_text_prefix_fts;", on: db)
+        } catch {
+            logger.error("Failed to remove damaged prefix search table: \(error.localizedDescription)")
+        }
+        return true
+    }
+
+    private static func executeInTransaction(_ sql: String, on db: OpaquePointer) throws {
+        try execute("BEGIN IMMEDIATE;", on: db)
+        do {
+            try execute(sql, on: db)
+            try execute("COMMIT;", on: db)
+        } catch {
+            try? execute("ROLLBACK;", on: db)
+            throw error
+        }
+    }
+
+    /// Removes an index that failed, so it never blocks OCR writes, prune
+    /// or Clear. Searches fall back at once; the index is rebuilt at the next
+    /// launch, or when the setting is turned on again.
+    private func removeBrokenPrefixIndex() {
+        hasPrefixIndex = false
+        prefixIndexUnavailable = true
+        guard let db else { return }
+        Self.dropPrefixSchema(on: db)
+    }
+
+    /// Runs a write of OCR data. If it fails while any index object exists,
+    /// the index is removed in its own transaction and the write is retried
+    /// once without it, so the real data never depends on the index.
+    private func withDataTransaction(_ body: () throws -> Void) throws {
+        do {
+            try withTransaction(body)
+        } catch {
+            guard let db, Self.prefixSchemaPresent(on: db) else { throw error }
+            Self.logger.error("Write failed with the prefix search index present; removing it: \(error.localizedDescription)")
+            removeBrokenPrefixIndex()
+            try withTransaction(body)
+        }
+    }
+
     private static func prefixIndexExists(on db: OpaquePointer) -> Bool {
         (try? hasRows(
             "SELECT 1 FROM sqlite_schema WHERE name = 'frame_text_prefix_state';",
@@ -947,24 +1050,37 @@ actor TextCache {
         )) ?? false
     }
 
+    /// Turns the Faster search setting on or off for this launch and later
+    /// ones. On builds the index in the background while the existing search
+    /// serves; off falls back at once, then drops the index and its triggers
+    /// in one transaction and compacts the file to reclaim their space.
+    func setPrefixIndexEnabled(_ enabled: Bool) {
+        guard enabled != usesPrefixIndex else { return }
+        usesPrefixIndex = enabled
+        guard let db else { return }
+        if enabled {
+            Self.createPrefixIndexIfPossible(on: db)
+            hasPrefixIndex = Self.prefixIndexExists(on: db)
+            prefixIndexUnavailable = false
+            startPrefixIndexBuildIfNeeded()
+        } else {
+            // A running build sees no index at its next batch and stops.
+            hasPrefixIndex = false
+            dropPrefixIndex()
+        }
+    }
+
+    /// Drops the index and its triggers, then compacts like `clear()`. Does
+    /// nothing, including no compaction, when the store has no index.
     private func dropPrefixIndex() {
-        guard let db, Self.prefixIndexExists(on: db) else { return }
+        guard let db, Self.prefixSchemaPresent(on: db) else { return }
+        guard Self.dropPrefixSchema(on: db) else { return }
+        Self.logger.info("Removed prefix search index")
         do {
-            try withTransaction {
-                try execute(
-                    """
-                    DROP TRIGGER IF EXISTS frame_text_prefix_stale_on_insert;
-                    DROP TRIGGER IF EXISTS frame_text_prefix_stale_on_update;
-                    DROP TRIGGER IF EXISTS frame_text_prefix_stale_on_delete;
-                    DROP TRIGGER IF EXISTS frame_text_prefix_empty_on_clear;
-                    DROP TABLE IF EXISTS frame_text_prefix_state;
-                    DROP TABLE IF EXISTS frame_text_prefix_fts;
-                    """
-                )
-            }
-            Self.logger.info("Removed prefix search index")
+            try execute("VACUUM;")
+            try checkpointTruncate()
         } catch {
-            Self.logger.error("Failed to remove prefix search index: \(error.localizedDescription)")
+            Self.logger.error("Compacting after removing prefix search index failed: \(error.localizedDescription)")
         }
     }
 
@@ -1076,7 +1192,7 @@ actor TextCache {
     }
 
     private func startPrefixIndexBuildIfNeeded() {
-        guard hasPrefixIndex, prefixIndexBuild == nil, !prefixIndexVerificationFailed else { return }
+        guard hasPrefixIndex, prefixIndexBuild == nil, !prefixIndexUnavailable else { return }
         prefixIndexBuild = Task(priority: .utility) { [weak self] in
             await self?.buildPrefixIndex()
         }
@@ -1089,6 +1205,7 @@ actor TextCache {
         defer { prefixIndexBuild = nil }
         let startedAt = ProcessInfo.processInfo.systemUptime
         var copiedRows = 0
+        var verificationFailed = false
         do {
             if let state = try readPrefixIndexState(), state.complete {
                 // A verified index that still matches needs no write at all.
@@ -1112,7 +1229,8 @@ actor TextCache {
                         state.complete = try prefixIndexMatchesFTS()
                         if !state.complete {
                             state.builtThrough = -1
-                            prefixIndexVerificationFailed = true
+                            prefixIndexUnavailable = true
+                            verificationFailed = true
                         }
                         finished = true
                     } else {
@@ -1127,11 +1245,13 @@ actor TextCache {
             }
         } catch {
             Self.logger.error("Prefix search index build failed: \(error.localizedDescription)")
+            removeBrokenPrefixIndex()
             return
         }
-        guard copiedRows > 0 || prefixIndexVerificationFailed else { return }
+        // A build that stopped because the setting was turned off is quiet.
+        guard verificationFailed || (copiedRows > 0 && (try? readPrefixIndexState())??.complete == true) else { return }
         let milliseconds = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
-        if prefixIndexVerificationFailed {
+        if verificationFailed {
             Self.logger.error("Prefix search index failed verification (rows=\(copiedRows), ms=\(milliseconds))")
         } else {
             Self.logger.info("Prefix search index ready (rows=\(copiedRows), ms=\(milliseconds))")
@@ -1219,8 +1339,21 @@ actor TextCache {
 
     // MARK: - FTS rowid map
 
+    private func dataVersion() throws -> Int64 {
+        try withPreparedStatement("PRAGMA data_version;") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw sqliteError(message: "Failed to read data version")
+            }
+            return sqlite3_column_int64(statement, 0)
+        }
+    }
+
     private func loadFTSFrameIDs() {
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
+        ftsMapDataVersion = nil
         do {
+            ftsMapDataVersion = try dataVersion()
             try withPreparedStatement("SELECT rowid, frame_id FROM frame_text_fts;") { statement in
                 while true {
                     switch sqlite3_step(statement) {
@@ -1389,17 +1522,18 @@ actor TextCache {
         asciiMatchQuery: String?,
         sinceEpoch: TimeInterval?
     ) throws -> Set<UUID> {
+        // One read transaction, so the index state, the MATCH, the rowid
+        // lookups and the filters all see the same snapshot.
+        try execute("BEGIN;")
+        defer {
+            if (try? execute("COMMIT;")) == nil { _ = try? execute("ROLLBACK;") }
+        }
+        // The map is reloaded before the search starts; if another connection
+        // committed since, its rowids may belong to other frames, so this
+        // snapshot resolves every hit from SQLite instead.
+        let mapIsCurrent = ftsMapDataVersion != nil && (try? dataVersion()) == ftsMapDataVersion
         var matches = Set<UUID>()
-        if let matchQuery {
-            // Read with no suspension point before the MATCH, so a build that
-            // voids and empties the index cannot run in between. An index
-            // voided by an outside write is rebuilt at the next launch;
-            // searches never write.
-            let usesPrefixIndex = (try? readPrefixIndexState())??.complete == true
-            let table = usesPrefixIndex ? "frame_text_prefix_fts" : "frame_text_fts"
-            #if DEBUG
-            if usesPrefixIndex { prefixIndexSearchCount += 1 }
-            #endif
+        func collectMatches(from table: String, matchQuery: String) throws {
             try withPreparedStatement(
                 "SELECT rowid FROM \(table) WHERE \(table) MATCH ?;"
             ) { statement in
@@ -1416,7 +1550,7 @@ actor TextCache {
                             return
                         }
                         let rowID = sqlite3_column_int64(statement, 0)
-                        if let frameID = frameIDsByFTSRowID[rowID] {
+                        if mapIsCurrent, let frameID = frameIDsByFTSRowID[rowID] {
                             matches.insert(frameID)
                             continue
                         }
@@ -1434,6 +1568,27 @@ actor TextCache {
                         matches.insert(frameID)
                     }
                 }
+            }
+        }
+        if let matchQuery {
+            // Read inside the snapshot with no suspension point before the
+            // MATCH, so a build that voids and empties the index cannot run
+            // in between. An index voided by an outside write is rebuilt at
+            // the next launch; searches never write.
+            let usesPrefixIndex = (try? readPrefixIndexState())??.complete == true
+            #if DEBUG
+            if usesPrefixIndex { prefixIndexSearchCount += 1 }
+            #endif
+            do {
+                try collectMatches(from: usesPrefixIndex ? "frame_text_prefix_fts" : "frame_text_fts", matchQuery: matchQuery)
+            } catch where usesPrefixIndex && !Task.isCancelled && db.map(sqlite3_errcode) != SQLITE_INTERRUPT {
+                // A damaged index must not fail the search: answer from the
+                // main table and stop using the index until it is rebuilt.
+                Self.logger.error("Prefix search index query failed; searching without it: \(error.localizedDescription)")
+                hasPrefixIndex = false
+                prefixIndexUnavailable = true
+                matches.removeAll()
+                try collectMatches(from: "frame_text_fts", matchQuery: matchQuery)
             }
         }
         if includesSubstringFallback {

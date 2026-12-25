@@ -6,7 +6,7 @@ All notable changes to JustNow will be documented in this file.
 
 ### Changed
 - Show search results faster with a long history. Typing a word into search now takes about a tenth of the time it did, and a search for a whole word finishes in a few thousandths of a second even with 100,000 saved frames. Results are the same as before.
-- Show results for the first one or two letters of a search several times faster with a long history. JustNow builds a small extra search index in the background the first time it opens after updating; search works as before until it is ready. It adds about a quarter to the size of the search database.
+- Add a Faster search option under Storage in Settings > Capture. It shows results for the first one or two letters of a search several times sooner with a long history, and uses about a quarter more disk space for search data. It is off by default. Search keeps working while JustNow prepares it in the background, and turning it off frees the space.
 
 ## [1.5.10] - 2026-12-03
 
