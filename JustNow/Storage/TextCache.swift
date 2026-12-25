@@ -1500,6 +1500,8 @@ actor TextCache {
                 }
             }
         } catch {
+            // Leave the map unloaded so the open or the next search retries.
+            ftsMapDataVersion = nil
             Self.logger.error("Failed to load FTS frame IDs: \(error.localizedDescription)")
         }
     }
