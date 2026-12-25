@@ -2586,6 +2586,90 @@ final class FrameBufferTests: XCTestCase {
         )
     }
 
+    /// Captures append or extend the newest span in place and fall back to a
+    /// full re-sort otherwise. Random captures across three displays (one
+    /// without an ID), cross-display timestamps out of order, repeated images,
+    /// RAM eviction, pause/resume, and prunes must always leave the projection
+    /// a full rebuild would, over the entries the repository holds.
+    func testRandomCapturesKeepTimelineEqualToFullRebuild() async throws {
+        let images = try (0..<4).map { try makeStructuredImage(seed: 300 + $0) }
+        let displays: [DisplayInfo?] = [
+            DisplayInfo(id: UUID(), displayID: 1, name: "A"),
+            DisplayInfo(id: UUID(), displayID: 2, name: "B"),
+            nil
+        ]
+        for (modeIndex, byteCap) in [nil, 4_000].enumerated() {
+            for seed in 0..<3 {
+                let storage = directory.appendingPathComponent("random-\(modeIndex)-\(seed)", isDirectory: true)
+                let store = try FrameStore(directory: storage)
+                let repository: any FrameRepository = byteCap.map {
+                    HybridFrameRepository(frameStore: store, byteCap: $0)
+                } ?? DiskFrameRepository(frameStore: store)
+                let buffer = try await FrameBuffer(
+                    retentionPolicy: .default24Hours,
+                    storageDirectory: storage,
+                    diagnosticsLog: nil,
+                    frameRepository: repository,
+                    historyStorageMode: byteCap.map { .hybridRAM(byteCap: $0) } ?? .allDisk
+                )
+                var generator = SeededGenerator(seed: UInt64(seed + 1) &* 0x9E37_79B9_7F4A_7C15)
+                var clock = Date().addingTimeInterval(-3_600)
+                try await buffer.beginCaptureSession(at: clock)
+                let context = "mode \(modeIndex) seed \(seed)"
+
+                for step in 0..<150 {
+                    let roll = Int.random(in: 0..<100, using: &generator)
+                    if roll < 4 {
+                        try await buffer.endCaptureSession(reason: .paused)
+                        clock.addTimeInterval(5)
+                        try await buffer.beginCaptureSession(at: clock)
+                    } else if roll < 7 {
+                        let oldest = buffer.getTimelineEntries().map(\.span.observedThroughAt).min() ?? clock
+                        let age = Date().timeIntervalSince(oldest) - Double.random(in: 0...60, using: &generator)
+                        await buffer.updateRetentionPolicy(
+                            RetentionPolicy(tiers: [RetentionTier(maxAge: max(1, age), minimumSpacing: 0)])
+                        )
+                    } else {
+                        // Mostly forward; sometimes another display reports a
+                        // slightly earlier time than the newest span, or the
+                        // same time, which ties the observation baselines.
+                        let advance = roll < 15 ? -0.3 : roll < 25 ? 0 : Double.random(in: 0.2...4, using: &generator)
+                        clock.addTimeInterval(advance)
+                        let repeatsImage = Int.random(in: 0..<100, using: &generator) < 55
+                        let image = images[repeatsImage ? 0 : Int.random(in: 0..<images.count, using: &generator)]
+                        let display = displays[Int.random(in: 0..<displays.count, using: &generator)]
+                        await buffer.addFrameSync(image, timestamp: clock, display: display)
+                    }
+                    XCTAssertTrue(
+                        buffer.timelineProjectionMatchesFullRebuildForTesting(),
+                        "\(context) step \(step)"
+                    )
+                    if step % 25 == 24 {
+                        // A durable round trip can move a Date by one ULP, so
+                        // compare epoch times at microsecond precision.
+                        func comparable(_ entries: [TimelineEntry]) -> Set<String> {
+                            Set(entries.map { entry in
+                                let span = entry.span
+                                let times = [span.startedAt, span.observedThroughAt]
+                                    .map { ($0.timeIntervalSince1970 * 1_000_000).rounded() }
+                                return "\(span.id) \(entry.frame.id) \(span.sessionID) \(times) "
+                                    + "\(span.observationCount) \(String(describing: span.displayID)) \(entry.frame.hash)"
+                            })
+                        }
+                        let repositoryTimeline = await repository.orderedTimeline()
+                        XCTAssertEqual(
+                            comparable(buffer.getTimelineEntries()),
+                            comparable(repositoryTimeline),
+                            "\(context) step \(step)"
+                        )
+                    }
+                }
+                XCTAssertGreaterThan(buffer.getTimelineEntries().count, 5, context)
+                try await buffer.endCaptureSession(reason: .paused)
+            }
+        }
+    }
+
     private func makeStructuredImage(seed: Int) throws -> CGImage {
         try XCTUnwrap(
             TestImageFactory.makeImage(width: 64, height: 64) { x, y in
