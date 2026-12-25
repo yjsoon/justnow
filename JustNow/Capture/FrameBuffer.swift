@@ -107,7 +107,7 @@ private enum CaptureDisplayKey: Hashable {
     }
 }
 
-private struct AcceptedCaptureObservation {
+private struct AcceptedCaptureObservation: Equatable {
     let hash: UInt64
     let timestamp: Date
 }
@@ -169,6 +169,13 @@ class FrameBuffer {
     /// payloads remain available for direct text grab and image viewing.
     private var durablePhysicalFrameIDs: Set<UUID> = []
     private var lastAcceptedObservation: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
+    /// The newest observation per display derived from `timelineEntries`
+    /// alone, which `lastAcceptedObservation` is reset to on every timeline
+    /// change. Kept so appending to the timeline need not rescan it.
+    private var timelineObservationBaselines: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
+    /// The span behind each row of `frames`, which is keyed by physical frame
+    /// that several spans can share.
+    private var browsingSpanIDs: [UUID] = []
     /// Hybrid mode only. A capture whose pixels are byte-identical to the
     /// previous one reuses its JPEG instead of encoding again (about 24 ms at
     /// 5K); the repository then extends the span as for any equal payload.
@@ -981,9 +988,11 @@ class FrameBuffer {
         nextTimelineOrder = 0
         durablePhysicalFrameIDs.removeAll()
         lastAcceptedObservation.removeAll()
+        timelineObservationBaselines.removeAll()
         lastEncodedCapture.removeAll()
         frames.removeAll()
         frameLookup.removeAll()
+        browsingSpanIDs.removeAll()
         decodedCacheGeneration += 1
         thumbnailCache.removeAllObjects()
         fullImageCache.removeAllObjects()
@@ -1516,8 +1525,17 @@ class FrameBuffer {
     private func applyRepositoryEffects(_ effects: FrameRepositoryEffects) async {
         await applyRepositoryInvalidation(effects.invalidation)
 
+        // Most captures add a new newest span or observe a display's current
+        // span again, which is applied in place. From the first upsert that
+        // is not, fall back to re-sorting and rebuilding; the result depends
+        // only on the entries and their insertion order, so it matches
+        // upserting everything first.
+        var remainingUpserts = effects.timelineUpserts[...]
+        while let entry = remainingUpserts.first, applyTimelineUpsertInPlace(entry) {
+            remainingUpserts.removeFirst()
+        }
         var timelineChanged = false
-        for entry in effects.timelineUpserts {
+        for entry in remainingUpserts {
             if let index = timelineEntries.firstIndex(where: { $0.span.id == entry.span.id }) {
                 timelineEntries[index] = entry
             } else {
@@ -1611,19 +1629,130 @@ class FrameBuffer {
     }
 
     private func rebuildBrowsingProjection() {
-        frames = timelineEntries
-            .sorted {
-                if $0.span.observedThroughAt != $1.span.observedThroughAt {
-                    return $0.span.observedThroughAt < $1.span.observedThroughAt
-                }
-                return persistedOrderPrecedes($0, $1)
-            }
-            .map(Self.browsingFrame(from:))
+        let ordered = browsingOrder()
+        browsingSpanIDs = ordered.map(\.span.id)
+        frames = ordered.map(Self.browsingFrame(from:))
         frameLookup.removeAll(keepingCapacity: true)
         for frame in frames {
             frameLookup[frame.id] = frame
         }
     }
+
+    private func browsingOrder() -> [TimelineEntry] {
+        timelineEntries.sorted {
+            if $0.span.observedThroughAt != $1.span.observedThroughAt {
+                return $0.span.observedThroughAt < $1.span.observedThroughAt
+            }
+            return persistedOrderPrecedes($0, $1)
+        }
+    }
+
+    /// Applies one upsert in place when it is a new span that sorts last, or
+    /// an existing span observed again that keeps its start-order position
+    /// and becomes the newest browsing row, as each display's current span
+    /// does on every capture. Leaves exactly the state that upserting,
+    /// re-sorting, and rebuilding would. Returns false without changing
+    /// anything for any other upsert.
+    private func applyTimelineUpsertInPlace(_ entry: TimelineEntry) -> Bool {
+        let span = entry.span
+        let existingOrder = timelineOrderBySpanID[span.id]
+        let order = existingOrder ?? nextTimelineOrder
+        let count = timelineEntries.count
+
+        // Start-time order. A new span has the highest insertion order, so
+        // it sorts last when it does not start before the newest span. An
+        // existing span keeps its frame and display and must keep its slot;
+        // a durable round trip can move `startedAt` by one ULP, so compare
+        // with its neighbours instead of its previous value.
+        let index: Int
+        let browsingRow: Int?
+        if existingOrder == nil {
+            index = count
+            browsingRow = nil
+        } else {
+            guard let found = timelineEntries.lastIndex(where: { $0.span.id == span.id }),
+                  let row = browsingSpanIDs.lastIndex(of: span.id) else {
+                return false
+            }
+            let previous = timelineEntries[found]
+            guard span.observedThroughAt >= previous.span.observedThroughAt,
+                  entry.frame.id == previous.frame.id,
+                  span.displayID == previous.span.displayID,
+                  found + 1 == count || timelineEntryPrecedes(entry, timelineEntries[found + 1]) else {
+                return false
+            }
+            index = found
+            browsingRow = row
+        }
+        guard index == 0 || timelineEntryPrecedes(timelineEntries[index - 1], entry) else {
+            return false
+        }
+
+        // Browsing order is by observation time, then insertion order. The
+        // span's row moves to the end, so the last other row must precede it.
+        // An existing last row only moved later, so it stays last.
+        if browsingRow != frames.count - 1,
+           let lastRow = frames.last,
+           let lastSpanID = browsingSpanIDs.last {
+            let lastOrder = timelineOrderBySpanID[lastSpanID] ?? .max
+            guard lastRow.timestamp < span.observedThroughAt
+                || (lastRow.timestamp == span.observedThroughAt && lastOrder < order) else {
+                return false
+            }
+        }
+
+        // The display's baseline is its latest observation, ties going to the
+        // entry later in start order. Only the newest entry is known to win a
+        // tie, so any other tie is left to the full rebuild.
+        let key = CaptureDisplayKey(span.displayID)
+        let current = timelineObservationBaselines[key]
+        let winsTie = index >= count - 1
+        if let current, span.observedThroughAt == current.timestamp, !winsTie {
+            return false
+        }
+        let takesBaseline = current.map {
+            span.observedThroughAt > $0.timestamp || (span.observedThroughAt == $0.timestamp && winsTie)
+        } ?? true
+
+        let browsingFrame = Self.browsingFrame(from: entry)
+        if let browsingRow {
+            timelineEntries[index] = entry
+            frames.remove(at: browsingRow)
+            browsingSpanIDs.remove(at: browsingRow)
+        } else {
+            timelineOrderBySpanID[span.id] = order
+            nextTimelineOrder += 1
+            timelineEntries.append(entry)
+        }
+        frames.append(browsingFrame)
+        browsingSpanIDs.append(span.id)
+        frameLookup[browsingFrame.id] = browsingFrame
+        if takesBaseline {
+            timelineObservationBaselines[key] = AcceptedCaptureObservation(
+                hash: entry.frame.hash,
+                timestamp: span.observedThroughAt
+            )
+        }
+        lastAcceptedObservation = timelineObservationBaselines
+        return true
+    }
+
+#if DEBUG
+    /// Whether the timeline projections equal what a full re-sort and rebuild
+    /// of the current entries would produce.
+    func timelineProjectionMatchesFullRebuildForTesting() -> Bool {
+        let ordered = browsingOrder()
+        var lookup: [UUID: StoredFrame] = [:]
+        for entry in ordered {
+            lookup[entry.frame.id] = Self.browsingFrame(from: entry)
+        }
+        return timelineEntries == timelineEntries.sorted(by: timelineEntryPrecedes)
+            && frames == ordered.map(Self.browsingFrame(from:))
+            && frameLookup == lookup
+            && browsingSpanIDs == ordered.map(\.span.id)
+            && timelineObservationBaselines == Self.observationBaselines(for: timelineEntries)
+    }
+#endif
 
     private func sortTimelineEntries() {
         timelineEntries.sort(by: timelineEntryPrecedes)
@@ -1642,14 +1771,23 @@ class FrameBuffer {
     }
 
     private func rebuildAcceptedObservationBaselines() {
-        lastAcceptedObservation.removeAll(keepingCapacity: true)
-        for entry in timelineEntries {
-            recordAcceptedObservation(
-                hash: entry.frame.hash,
-                timestamp: entry.span.observedThroughAt,
-                displayID: entry.span.displayID
-            )
+        timelineObservationBaselines = Self.observationBaselines(for: timelineEntries)
+        lastAcceptedObservation = timelineObservationBaselines
+    }
+
+    /// The latest observation per display; among equal times, the entry
+    /// later in `entries` wins.
+    private static func observationBaselines(
+        for entries: [TimelineEntry]
+    ) -> [CaptureDisplayKey: AcceptedCaptureObservation] {
+        var baselines: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
+        for entry in entries {
+            let key = CaptureDisplayKey(entry.span.displayID)
+            let timestamp = entry.span.observedThroughAt
+            guard timestamp >= (baselines[key]?.timestamp ?? .distantPast) else { continue }
+            baselines[key] = AcceptedCaptureObservation(hash: entry.frame.hash, timestamp: timestamp)
         }
+        return baselines
     }
 
     private func recordAcceptedObservation(hash: UInt64, timestamp: Date, displayID: UUID?) {
