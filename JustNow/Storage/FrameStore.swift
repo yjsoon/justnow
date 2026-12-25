@@ -1548,7 +1548,10 @@ nonisolated enum FrameStoreFile {
 
         guard let mapping = mmap(nil, size, PROT_READ, MAP_PRIVATE, descriptor, 0),
               mapping != MAP_FAILED else {
-            throw CocoaError(.fileReadUnknown)
+            // A mapping failure says nothing about the payload, so read it
+            // rather than let a caller quarantine a readable frame.
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+            return try handle.readToEnd() ?? Data()
         }
         return Data(bytesNoCopy: mapping, count: size, deallocator: .custom { pointer, count in
             munmap(pointer, count)
