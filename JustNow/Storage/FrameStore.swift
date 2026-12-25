@@ -74,6 +74,8 @@ actor FrameStore {
     private static let migratedManifestFilename = "manifest.json.migrated"
     private static let recoveryDirectoryName = "recovery"
     private static let lockFilename = ".store.lock"
+    /// Enough of a payload for ImageIO to parse a JPEG header at startup.
+    private static let payloadHeaderProbeLength = 64 * 1024
 
     private let fileManager = FileManager.default
     private let storageURL: URL
@@ -1238,9 +1240,24 @@ actor FrameStore {
 
                 let payloadIsValid: Bool
                 do {
-                    let data = try FrameStoreFile.readRegularFile(at: payloadURL)
-                    payloadIsValid = Int64(data.count) == metadata.fileSize
-                        && ImageEncoder.cgImage(from: data) != nil
+                    // Check the length, then the JPEG header from the first
+                    // bytes, so startup does not read every byte of history.
+                    // Only a prefix that cannot decide reads the whole file.
+                    let head = try FrameStoreFile.readRegularFilePrefix(
+                        at: payloadURL,
+                        maxLength: payloadHeaderProbeLength
+                    )
+                    if head.fileSize != metadata.fileSize {
+                        payloadIsValid = false
+                    } else if ImageEncoder.cgImage(from: head.prefix) != nil {
+                        payloadIsValid = true
+                    } else if Int64(head.prefix.count) == head.fileSize {
+                        payloadIsValid = false
+                    } else {
+                        let data = try FrameStoreFile.readRegularFile(at: payloadURL)
+                        payloadIsValid = Int64(data.count) == metadata.fileSize
+                            && ImageEncoder.cgImage(from: data) != nil
+                    }
                 } catch {
                     payloadIsValid = false
                 }
@@ -1525,5 +1542,35 @@ nonisolated enum FrameStoreFile {
 
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         return try handle.readToEnd() ?? Data()
+    }
+
+    /// Reads at most `maxLength` bytes from the start of a regular file and
+    /// returns them with the file's size. Read errors throw.
+    static func readRegularFilePrefix(at url: URL, maxLength: Int) throws -> (prefix: Data, fileSize: Int64) {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        defer { Darwin.close(descriptor) }
+
+        var fileStatus = stat()
+        guard fstat(descriptor, &fileStatus) == 0,
+              fileStatus.st_mode & S_IFMT == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+
+        var prefix = Data(count: Int(min(Int64(maxLength), fileStatus.st_size)))
+        var filled = 0
+        while filled < prefix.count {
+            let count = prefix.withUnsafeMutableBytes { buffer in
+                pread(descriptor, buffer.baseAddress! + filled, buffer.count - filled, off_t(filled))
+            }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            filled += count
+        }
+        return (prefix, fileStatus.st_size)
     }
 }
