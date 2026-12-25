@@ -499,6 +499,38 @@ final class TextCacheTests: XCTestCase {
         XCTAssertGreaterThan(foundationMatches, 1_000, "The corpus must exercise many real matches")
     }
 
+    /// Direct prefilter checks: through searchFrameIDs an FTS prefix hit can
+    /// hide a row the prefilter wrongly rejected. Each pass case has a reject
+    /// control so a filter that always passes fails too.
+    func testUnicodeSubstringPrefilterEdgeCases() {
+        func mayMatch(_ token: String, _ bytes: [UInt8]) -> Bool {
+            (bytes + [0]).withUnsafeBufferPointer { UnicodeContainsPrefilter(token: token).mayMatch($0.baseAddress!) }
+        }
+        func mayMatch(_ token: String, _ text: String) -> Bool { mayMatch(token, Array(text.utf8)) }
+
+        // Expanding folds: ﬓ folds to մն and ß to ss.
+        XCTAssertTrue(mayMatch("ՄՆ", "xﬓy"))
+        XCTAssertTrue(mayMatch("STRASSE", "straße"))
+        XCTAssertFalse(mayMatch("ՄՆ", "xmny"))
+
+        // Malformed UTF-8 is left to Foundation, which repairs it.
+        XCTAssertTrue(mayMatch("é", [0x78, 0xC3, 0x28, 0x79]))       // bad continuation
+        XCTAssertTrue(mayMatch("é", [0x78, 0xF0, 0x9F]))             // truncated at the end
+        XCTAssertTrue(mayMatch("é", [0x78, 0xED, 0xA0, 0x80]))       // encoded surrogate
+        XCTAssertFalse(mayMatch("é", [0x78, 0x28, 0x79]))
+
+        // 62 Characters fit the filter; a longer token is filtered on its
+        // first 62 and Foundation checks the rest.
+        let ideographs = (0..<63).map { Character(Unicode.Scalar(0x4E00 + $0)!) }
+        let token62 = String(ideographs.prefix(62))
+        let token63 = String(ideographs)
+        XCTAssertTrue(mayMatch(token62, "x" + token62 + "y"))
+        XCTAssertFalse(mayMatch(token62, String(ideographs.prefix(61)) + "y" + String(ideographs[61])))
+        XCTAssertTrue(mayMatch(token63, "x" + token62 + "y"))
+        XCTAssertNil(("x" + token62 + "y").range(of: token63, options: .caseInsensitive))
+        XCTAssertFalse(mayMatch(token63, String(ideographs.prefix(61)) + "y" + String(ideographs[61...])))
+    }
+
     func testSymlinkedDatabaseIsRejectedWithoutTouchingExternalFile() async throws {
         let externalURL = try symlinkTextCache(at: databaseURL)
         defer { try? FileManager.default.removeItem(at: externalURL) }
