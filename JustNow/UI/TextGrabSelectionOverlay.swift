@@ -30,16 +30,10 @@ enum TextGrabBannerState: Equatable {
 
     var subtitle: String? {
         switch self {
-        case .hint:
-            return nil
-        case .processing:
-            return "Release the selection and JustNow will clean it up for you."
         case .copied(let preview):
             return preview
-        case .noTextFound:
-            return "Try a tighter selection around the words you want."
-        case .failed:
-            return "Try again on a sharper frame."
+        case .hint, .processing, .noTextFound, .failed:
+            return nil
         }
     }
 

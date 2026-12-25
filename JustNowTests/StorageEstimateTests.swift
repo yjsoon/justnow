@@ -9,10 +9,9 @@ final class StorageEstimateTests: XCTestCase {
         let hybrid = StorageEstimate.projectionKind(for: .hybridRAM(byteCap: 512))
 
         XCTAssertEqual(allDisk, .allDiskJPEGPayloadEstimate)
-        XCTAssertTrue(allDisk.qualifier.contains("not total allocated disk space"))
+        XCTAssertEqual(allDisk.valuePrefix, "≈")
         XCTAssertEqual(hybrid, .conservativeAllDiskJPEGBound)
-        XCTAssertTrue(hybrid.title.contains("Conservative"))
-        XCTAssertTrue(hybrid.qualifier.contains("all-disk JPEG bound"))
+        XCTAssertEqual(hybrid.valuePrefix, "Up to ")
     }
 
     private func sample(

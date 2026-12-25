@@ -4,19 +4,12 @@ nonisolated enum StorageProjectionKind: Sendable, Equatable {
     case allDiskJPEGPayloadEstimate
     case conservativeAllDiskJPEGBound
 
-    var title: String {
+    /// Prefix for the projected byte count: hybrid mode usually keeps fewer
+    /// JPEG bytes on disk than the all-disk projection, so it reads as a bound.
+    var valuePrefix: String {
         switch self {
-        case .allDiskJPEGPayloadEstimate: "Projected JPEG payloads"
-        case .conservativeAllDiskJPEGBound: "Conservative disk JPEG bound"
-        }
-    }
-
-    var qualifier: String {
-        switch self {
-        case .allDiskJPEGPayloadEstimate:
-            "This estimates encoded JPEG payload bytes, not total allocated disk space."
-        case .conservativeAllDiskJPEGBound:
-            "This is a conservative all-disk JPEG bound; hybrid mode normally keeps fewer JPEG bytes durably."
+        case .allDiskJPEGPayloadEstimate: "≈"
+        case .conservativeAllDiskJPEGBound: "Up to "
         }
     }
 }
