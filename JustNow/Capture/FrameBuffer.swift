@@ -254,11 +254,41 @@ class FrameBuffer {
 
     // Thumbnail cache for quick access
     private let thumbnailCache = NSCache<NSUUID, CGImage>()
-    private let fullImageCache = NSCache<NSUUID, CGImage>()
-    private var inFlightFullImageLoads: [UUID: Task<CGImage, Error>] = [:]
+    /// Overlay previews: frames decoded off the main thread at the size the
+    /// overlay draws them.
+    private let previewImageCache = NSCache<NSUUID, FramePreviewImage>()
+    private var inFlightPreviewLoads: [PreviewLoadKey: PreviewImageLoad] = [:]
+    /// Frames this buffer put in `previewImageCache`, so prefetch can evict
+    /// the ones it no longer needs. NSCache may already have dropped some.
+    private var cachedPreviewFrameIDs: Set<UUID> = []
+    /// The size the overlay last asked for. The cache holds one preview per
+    /// frame, so a render for an older size must not replace a current one.
+    private var latestPreviewFittingPixelSize: CGSize?
+    private let previewRenderLimiter = PreviewRenderLimiter(limit: 2)
     private var decodedCacheGeneration = 0
 
-    private static let fullImageCacheByteBudget: Int = 256 * 1024 * 1024
+    /// Loads are shared per frame and size; a load for another size runs
+    /// and cancels independently.
+    private struct PreviewLoadKey: Hashable {
+        let frameID: UUID
+        let width: Int
+        let height: Int
+
+        init(frameID: UUID, fittingPixelSize: CGSize) {
+            self.frameID = frameID
+            width = Int(fittingPixelSize.width)
+            height = Int(fittingPixelSize.height)
+        }
+    }
+
+    private struct PreviewImageLoad {
+        let id: UUID
+        let task: Task<FramePreviewImage, Error>
+        /// Callers still awaiting `task`; the last one to cancel cancels it.
+        var waiters: Int
+    }
+
+    private static let previewImageCacheByteBudget: Int = 256 * 1024 * 1024
     private static let thumbnailCacheByteBudget: Int = 16 * 1024 * 1024
 
     private static func byteCost(of image: CGImage) -> Int {
@@ -316,8 +346,8 @@ class FrameBuffer {
         // real memory pressure.
         thumbnailCache.countLimit = 200
         thumbnailCache.totalCostLimit = Self.thumbnailCacheByteBudget
-        fullImageCache.countLimit = 12
-        fullImageCache.totalCostLimit = Self.fullImageCacheByteBudget
+        previewImageCache.countLimit = 12
+        previewImageCache.totalCostLimit = Self.previewImageCacheByteBudget
 
         // Reconcile disk and database before materialising the in-memory
         // timeline, so rows whose full JPEG disappeared never become phantom
@@ -679,15 +709,48 @@ class FrameBuffer {
         await applyRepositoryEffects(result.effects)
     }
 
-    /// Load full-resolution image from disk
+    /// Full-resolution image for text grab, crops, OCR and export. It is not
+    /// cached: it decodes lazily when first used, and the overlay draws previews.
     func getFullImage(for frame: StoredFrame) async throws -> CGImage {
-        try await loadFullImage(for: frame)
+        try await frameRepository.loadFullImage(id: frame.id)
     }
 
-    func prefetchFullImages(for frames: [StoredFrame]) async {
+    /// The frame decoded off the main thread to fit `fittingPixelSize`, so the
+    /// overlay's draw is a copy rather than a JPEG decode and resample.
+    func getPreviewImage(for frame: StoredFrame, fittingPixelSize: CGSize) async throws -> CGImage {
+        // Prefetch may still be running at the previous overlay size; only the
+        // displayed-frame request defines which size the cache should keep.
+        latestPreviewFittingPixelSize = fittingPixelSize
+        return try await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize).image
+    }
+
+    /// Loads `frames` in order, after evicting previews for every other frame
+    /// except `selectedFrame`. Stops before the cache budget could no longer
+    /// hold them plus the selected frame, since NSCache does not evict in LRU
+    /// order and loading past it could evict frames nearer the selection.
+    func prefetchPreviewImages(
+        for frames: [StoredFrame],
+        keeping selectedFrame: StoredFrame?,
+        fittingPixelSize: CGSize
+    ) async {
+        var keep = Set(frames.map(\.id))
+        if let selectedFrame { keep.insert(selectedFrame.id) }
+        for id in cachedPreviewFrameIDs.subtracting(keep) {
+            previewImageCache.removeObject(forKey: id as NSUUID)
+        }
+        cachedPreviewFrameIDs.formIntersection(keep)
+
+        // Pressure, prune or clear bumps the generation; refilling the cache
+        // after that would undo the invalidation.
+        let generation = decodedCacheGeneration
+        var prefetchedBytes = 0
         for frame in frames {
-            guard !Task.isCancelled else { return }
-            _ = try? await loadFullImage(for: frame)
+            guard !Task.isCancelled, generation == decodedCacheGeneration else { return }
+            let preview = try? await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize)
+            guard generation == decodedCacheGeneration else { return }
+            guard let preview else { continue }
+            prefetchedBytes += preview.byteCost
+            if prefetchedBytes + 2 * preview.byteCost > Self.previewImageCacheByteBudget { return }
         }
     }
 
@@ -990,11 +1053,9 @@ class FrameBuffer {
         frameLookup.removeAll()
         decodedCacheGeneration += 1
         thumbnailCache.removeAllObjects()
-        fullImageCache.removeAllObjects()
-        for task in inFlightFullImageLoads.values {
-            task.cancel()
-        }
-        inFlightFullImageLoads.removeAll()
+        previewImageCache.removeAllObjects()
+        cachedPreviewFrameIDs.removeAll()
+        cancelInFlightPreviewLoads()
         try await textCache.clear()
     }
 
@@ -1110,11 +1171,9 @@ class FrameBuffer {
         cancelBackgroundOCRIndexing(clearQueue: true)
         decodedCacheGeneration += 1
         thumbnailCache.removeAllObjects()
-        fullImageCache.removeAllObjects()
-        for task in inFlightFullImageLoads.values {
-            task.cancel()
-        }
-        inFlightFullImageLoads.removeAll()
+        previewImageCache.removeAllObjects()
+        cachedPreviewFrameIDs.removeAll()
+        cancelInFlightPreviewLoads()
         return result
     }
 
@@ -1218,38 +1277,93 @@ class FrameBuffer {
         continuation.resume(returning: .cancelled)
     }
 
-    private func loadFullImage(for frame: StoredFrame) async throws -> CGImage {
-        let key = frame.id as NSUUID
-        if let cached = fullImageCache.object(forKey: key) {
+    private func loadPreviewImage(
+        for frame: StoredFrame,
+        fittingPixelSize: CGSize
+    ) async throws -> FramePreviewImage {
+        let frameID = frame.id
+        let key = frameID as NSUUID
+        if let cached = previewImageCache.object(forKey: key), cached.fittingPixelSize == fittingPixelSize {
             return cached
         }
 
-        if let inFlight = inFlightFullImageLoads[frame.id] {
-            return try await inFlight.value
-        }
-
         let generation = decodedCacheGeneration
-        let repository = frameRepository
-        let loadTask = Task(priority: .userInitiated) {
-            try await repository.loadFullImage(id: frame.id)
+        let loadKey = PreviewLoadKey(frameID: frameID, fittingPixelSize: fittingPixelSize)
+        let load: PreviewImageLoad
+        if let inFlight = inFlightPreviewLoads[loadKey] {
+            load = inFlight
+            inFlightPreviewLoads[loadKey]?.waiters += 1
+        } else {
+            let repository = frameRepository
+            let limiter = previewRenderLimiter
+            // Prefetch renders at its own lower priority; awaiting from the
+            // preview escalates it.
+            let task = Task.detached(priority: Task.currentPriority) {
+                let source = try await repository.loadPreviewSourceImage(id: frameID)
+                try await limiter.acquire()
+                let preview = Task.isCancelled
+                    ? nil
+                    : FramePreviewImage(source: source, fittingPixelSize: fittingPixelSize)
+                await limiter.release()
+                guard let preview else { throw CancellationError() }
+                return preview
+            }
+            load = PreviewImageLoad(id: UUID(), task: task, waiters: 1)
+            inFlightPreviewLoads[loadKey] = load
         }
-        inFlightFullImageLoads[frame.id] = loadTask
 
+        let loadID = load.id
+        let task = load.task
+        let result: Result<FramePreviewImage, Error>
         do {
-            let image = try await loadTask.value
-            if generation == decodedCacheGeneration, frameLookup[frame.id] != nil {
-                fullImageCache.setObject(image, forKey: key, cost: Self.byteCost(of: image))
-            }
-            if generation == decodedCacheGeneration {
-                inFlightFullImageLoads.removeValue(forKey: frame.id)
-            }
-            return image
+            result = .success(try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                Task { @MainActor in self.abandonPreviewLoad(key: loadKey, loadID: loadID) }
+            })
         } catch {
-            if generation == decodedCacheGeneration {
-                inFlightFullImageLoads.removeValue(forKey: frame.id)
-            }
-            throw error
+            result = .failure(error)
         }
+
+        if generation == decodedCacheGeneration {
+            if inFlightPreviewLoads[loadKey]?.id == loadID {
+                inFlightPreviewLoads.removeValue(forKey: loadKey)
+            }
+            // A render that finished after its callers moved on is still cached.
+            // Prefetch before any overlay request may fill an empty size; once
+            // the overlay has asked, a stale size must not replace that entry.
+            if case .success(let preview) = result, frameLookup[frame.id] != nil,
+               latestPreviewFittingPixelSize == nil
+                || fittingPixelSize == latestPreviewFittingPixelSize {
+                previewImageCache.setObject(preview, forKey: key, cost: preview.byteCost)
+                cachedPreviewFrameIDs.insert(frameID)
+            }
+        }
+        // A load cancelled by invalidation (memory pressure, prune, clear) is not
+        // retried here: prefetch must not decode again straight after pressure,
+        // and the overlay falls back to the full image for its own frame.
+        return try result.get()
+    }
+
+    /// A caller stopped waiting. Once nobody waits, cancel the load: a render
+    /// that has not started never starts, and one under way finishes and is
+    /// cached for the caller's own late result.
+    private func abandonPreviewLoad(key: PreviewLoadKey, loadID: UUID) {
+        guard var load = inFlightPreviewLoads[key], load.id == loadID else { return }
+        load.waiters -= 1
+        if load.waiters > 0 {
+            inFlightPreviewLoads[key] = load
+        } else {
+            load.task.cancel()
+            inFlightPreviewLoads.removeValue(forKey: key)
+        }
+    }
+
+    private func cancelInFlightPreviewLoads() {
+        for load in inFlightPreviewLoads.values {
+            load.task.cancel()
+        }
+        inFlightPreviewLoads.removeAll()
     }
 
     private func enqueueIngest(
@@ -1596,10 +1710,7 @@ class FrameBuffer {
         let finalPhysicalFrameIDs = invalidation.finalPhysicalFrameIDs
         guard !finalPhysicalFrameIDs.isEmpty else { return }
         decodedCacheGeneration += 1
-        for task in inFlightFullImageLoads.values {
-            task.cancel()
-        }
-        inFlightFullImageLoads.removeAll()
+        cancelInFlightPreviewLoads()
         // Volatile payloads are never background-indexed. Restrict OCR queue
         // and SQLite cleanup to IDs known durable before this invalidation;
         // timeline membership already fences any launch-scoped direct-search
@@ -1609,7 +1720,8 @@ class FrameBuffer {
         removeQueuedOCRFrames(ids: durableFinalFrameIDs)
         for id in finalPhysicalFrameIDs {
             thumbnailCache.removeObject(forKey: id as NSUUID)
-            fullImageCache.removeObject(forKey: id as NSUUID)
+            previewImageCache.removeObject(forKey: id as NSUUID)
+            cachedPreviewFrameIDs.remove(id)
         }
         await textCache.removeText(forFrameIDs: durableFinalFrameIDs)
     }

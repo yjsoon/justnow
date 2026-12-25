@@ -253,6 +253,9 @@ nonisolated protocol FrameRepository: Sendable {
     ) async throws -> FrameRepositorySaveResult
 
     func loadFullImage(id: UUID) async throws -> CGImage
+    /// The full image for an overlay preview render, decoded so its memory is
+    /// released promptly. Defaults to `loadFullImage`.
+    func loadPreviewSourceImage(id: UUID) async throws -> CGImage
     func loadThumbnail(id: UUID) async -> CGImage?
     func exportFrame(id: UUID, timestamp: Date) async throws -> URL
     func exportCroppedImage(_ image: CGImage, timestamp: Date) async throws -> URL
@@ -275,6 +278,10 @@ nonisolated protocol FrameRepository: Sendable {
 extension FrameRepository {
     func captureAdmissionMode() async -> FrameCaptureAdmissionMode {
         .diskCadenceFiltered
+    }
+
+    func loadPreviewSourceImage(id: UUID) async throws -> CGImage {
+        try await loadFullImage(id: id)
     }
 
     func acquirePayloadLease(for physicalFrameIDs: Set<UUID>) async -> any FrameRepositoryPayloadLease {
@@ -411,6 +418,14 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
 
     func loadFullImage(id: UUID) async throws -> CGImage {
         try await frameStore.loadFullImage(id: id)
+    }
+
+    func loadPreviewSourceImage(id: UUID) async throws -> CGImage {
+        let data = try await frameStore.encodedPayload(id: id)
+        guard let image = ImageEncoder.previewSourceImage(from: data) else {
+            throw FrameStoreError.imageDecodingFailed
+        }
+        return image
     }
 
     func loadThumbnail(id: UUID) async -> CGImage? {

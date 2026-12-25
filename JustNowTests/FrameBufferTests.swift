@@ -81,6 +81,45 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.getTimelineEntries().count, 1)
     }
 
+    private let previewBounds = CGSize(width: 32, height: 32)
+
+    func testPreviewIsDecodedToFitItsBoundsWhileFullImageKeepsSourcePixels() async throws {
+        let image = try XCTUnwrap(TestImageFactory.makeImage(width: 400, height: 100) { x, _ in
+            x < 200 ? (240, 20, 20) : (20, 20, 240)
+        })
+        let frame = StoredFrame(id: UUID(), timestamp: Date(), hash: 1, displayID: nil, displayName: nil)
+        let repository = FrameRepositoryProbe(
+            frames: [frame],
+            image: image,
+            exportedURL: directory.appendingPathComponent("export.jpg")
+        )
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository
+        )
+
+        // Width-limited: 400x100 into 150x150 keeps the 4:1 aspect.
+        let preview = try await buffer.getPreviewImage(
+            for: frame,
+            fittingPixelSize: CGSize(width: 150, height: 150)
+        )
+        XCTAssertEqual(preview.width, 150)
+        XCTAssertEqual(preview.height, 38)
+        // Larger bounds never upscale.
+        let unscaled = try await buffer.getPreviewImage(
+            for: frame,
+            fittingPixelSize: CGSize(width: 1_000, height: 1_000)
+        )
+        XCTAssertEqual(unscaled.width, 400)
+        XCTAssertEqual(unscaled.height, 100)
+        // Text grab, crops and OCR need source pixels, not the preview.
+        let full = try await buffer.getFullImage(for: frame)
+        XCTAssertEqual(full.width, 400)
+        XCTAssertEqual(full.height, 100)
+    }
+
     func testCriticalPressureClearsDecodedCacheWithoutFlushingOrWritingTextCache() async throws {
         let image = try makeStructuredImage(seed: 901)
         let frame = StoredFrame(
@@ -103,13 +142,13 @@ final class FrameBufferTests: XCTestCase {
         )
         let baselineTextWrites = await buffer.textCache.mutationTransactionCountForTesting()
 
-        _ = try await buffer.getFullImage(for: frame)
-        _ = try await buffer.getFullImage(for: frame)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         let initialFullImageRequests = await repository.fullImageRequests()
         XCTAssertEqual(initialFullImageRequests.count, 1)
 
         _ = await buffer.respondToMemoryPressure(.critical)
-        _ = try await buffer.getFullImage(for: frame)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
 
         let finalTextWrites = await buffer.textCache.mutationTransactionCountForTesting()
         let fullImageRequests = await repository.fullImageRequests()
@@ -142,16 +181,55 @@ final class FrameBufferTests: XCTestCase {
         )
 
         let firstLoad = Task { @MainActor in
-            try? await buffer.getFullImage(for: frame)
+            try? await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         }
         await repository.waitForFullImageInvocation()
         _ = await buffer.respondToMemoryPressure(.critical)
         await repository.resumeSuspendedFullImage()
-        _ = await firstLoad.value
-        _ = try await buffer.getFullImage(for: frame)
+        let cancelledLoad = await firstLoad.value
+        XCTAssertNil(cancelledLoad, "Pressure must cancel the in-flight preview")
+        let requestsBeforeReload = await repository.fullImageRequests()
+        XCTAssertEqual(requestsBeforeReload, [frame.id], "A load cancelled by pressure must not be retried")
 
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         let requests = await repository.fullImageRequests()
         XCTAssertEqual(requests, [frame.id, frame.id])
+    }
+
+    func testCriticalPressureStopsPrefetchFromRefillingCache() async throws {
+        let image = try makeStructuredImage(seed: 906)
+        let frames = (0..<3).map { index in
+            StoredFrame(
+                id: UUID(),
+                timestamp: Date(timeIntervalSince1970: TimeInterval(index)),
+                hash: UInt64(906 + index),
+                displayID: nil,
+                displayName: nil
+            )
+        }
+        let repository = FrameRepositoryProbe(
+            frames: frames,
+            image: image,
+            exportedURL: directory.appendingPathComponent("export.jpg"),
+            suspendFirstFullImage: true
+        )
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository
+        )
+
+        let prefetch = Task {
+            await buffer.prefetchPreviewImages(for: frames, keeping: nil, fittingPixelSize: previewBounds)
+        }
+        await repository.waitForFullImageInvocation()
+        _ = await buffer.respondToMemoryPressure(.critical)
+        await repository.resumeSuspendedFullImage()
+        await prefetch.value
+
+        let requests = await repository.fullImageRequests()
+        XCTAssertEqual(requests, [frames[0].id], "Prefetch must stop once pressure invalidates the cache")
     }
 
     func testSuspendedPressureEffectsReturningAfterSuccessfulClearAreDiscarded() async throws {
@@ -880,7 +958,7 @@ final class FrameBufferTests: XCTestCase {
 
         XCTAssertEqual(buffer.getFrames(), [first, second])
 
-        await buffer.prefetchFullImages(for: [second])
+        await buffer.prefetchPreviewImages(for: [second], keeping: nil, fittingPixelSize: previewBounds)
         let fullImageRequests = await repository.fullImageRequests()
         XCTAssertEqual(fullImageRequests, [second.id])
 
@@ -2196,7 +2274,7 @@ final class FrameBufferTests: XCTestCase {
         let oldEntry = try XCTUnwrap(buffer.getTimelineEntries().only)
         let cached = await buffer.cacheOCRTextIfCurrent("phantom synthetic OCR", for: oldEntry.frame)
         XCTAssertTrue(cached)
-        _ = try await buffer.getFullImage(for: oldEntry.frame)
+        _ = try await buffer.getPreviewImage(for: oldEntry.frame, fittingPixelSize: previewBounds)
         let metadata = await store.getAllMetadata()
         let oldMetadata = try XCTUnwrap(metadata.only)
         XCTAssertEqual(oldMetadata.id, oldEntry.frame.id)
@@ -2244,7 +2322,7 @@ final class FrameBufferTests: XCTestCase {
         let staleWriteAccepted = await buffer.cacheOCRTextIfCurrent("phantom stale write", for: oldEntry.frame)
         XCTAssertFalse(staleWriteAccepted)
         do {
-            _ = try await buffer.getFullImage(for: oldEntry.frame)
+            _ = try await buffer.getPreviewImage(for: oldEntry.frame, fittingPixelSize: previewBounds)
             XCTFail("Deleted identity must not remain readable from the decoded-image cache")
         } catch {
             // The unlinked payload cannot be loaded once its cached image is evicted.
