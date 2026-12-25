@@ -287,10 +287,12 @@ class FrameBuffer {
         let resolvedHistoryStorageMode = historyStorageMode ?? HistoryStorageMode.launchDefault()
         self.historyStorageMode = resolvedHistoryStorageMode
         let resolvedFrameRepository: any FrameRepository
+        var openedStoreIsReconciled = false
         if let frameRepository {
             resolvedFrameRepository = frameRepository
         } else {
             let frameStore = try FrameStore(directory: storageDirectory)
+            openedStoreIsReconciled = frameStore.framesDirectoryReconciledAtOpen
             switch resolvedHistoryStorageMode {
             case .allDisk:
                 resolvedFrameRepository = DiskFrameRepository(frameStore: frameStore)
@@ -315,8 +317,11 @@ class FrameBuffer {
 
         // Reconcile disk and database before materialising the in-memory
         // timeline, so rows whose full JPEG disappeared never become phantom
-        // frames for the rest of this launch.
-        try await self.frameRepository.cleanupOrphans()
+        // frames for the rest of this launch. A store opened just now has
+        // usually done this already, checking every row and file.
+        if !openedStoreIsReconciled {
+            try await self.frameRepository.cleanupOrphans()
+        }
 
         // Load persisted frames
         await loadPersistedFrames()
@@ -1174,9 +1179,7 @@ class FrameBuffer {
                 latestObservationByFrameID[entry.frame.id] = timestamp
             }
         }
-        for (frameID, timestamp) in latestObservationByFrameID {
-            await textCache.updateTimestamp(for: frameID, timestamp: timestamp)
-        }
+        await textCache.updateTimestamps(latestObservationByFrameID)
     }
 
     func enableBlackFrameFilter(for seconds: TimeInterval) {

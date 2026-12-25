@@ -60,6 +60,7 @@ actor FrameStore {
         let database: FrameDatabase
         let storeID: String
         let migratedThisLaunch: Bool
+        let framesDirectoryReconciled: Bool
     }
 
     private struct LegacyManifestPayload {
@@ -88,6 +89,9 @@ actor FrameStore {
     private let storeLock: FrameStoreLock
     private let database: FrameDatabase
     private let storeID: String
+    /// True when opening checked every row's payload and every file in the
+    /// frames directory, so an immediate `cleanupOrphans` would find nothing.
+    nonisolated let framesDirectoryReconciledAtOpen: Bool
     private let screenshotsDirectory: URL?
     private let clearPayloadRemoval: FrameStoreClearPayloadRemoval?
     private let promotionPayloadDidWrite: FrameStorePromotionPayloadDidWrite?
@@ -166,6 +170,7 @@ actor FrameStore {
         )
         database = prepared.database
         storeID = prepared.storeID
+        framesDirectoryReconciledAtOpen = prepared.framesDirectoryReconciled
 
         try Self.finaliseLegacyManifestBackupIfNeeded(
             fileManager: fileManager,
@@ -984,17 +989,22 @@ actor FrameStore {
 
         var database: FrameDatabase
         var openedDatabase: FrameDatabase?
+        var probedRows: [FrameMetadata]?
         do {
+            // Opening validates the schema and decodes the whole timeline.
             let candidate = try FrameDatabase(
                 url: databaseURL,
                 durableCommitHook: durableCommitHook
             )
             openedDatabase = candidate
             _ = try candidate.deleteFramesWithUnusableFilenames()
-            _ = try candidate.allMetadata()
-            _ = try candidate.allTimelineEntries()
+            // Decoding every row here, inside the corruption handler, moves a
+            // damaged database to recovery instead of failing launch. The
+            // rows are then reused to reconcile the frames directory.
+            probedRows = try candidate.allMetadata()
             database = candidate
         } catch {
+            probedRows = nil
             openedDatabase?.close()
             // A busy/full/unavailable database, or a newer schema, does not
             // prove damaged history. Leave its files in place so startup can
@@ -1042,15 +1052,21 @@ actor FrameStore {
                         reason: "unexpected-legacy-manifest",
                         items: [manifestURL]
                     )
-                    try reconcileOwnedFramesDirectory(
+                    let reconciled = try reconcileOwnedFramesDirectory(
                         fileManager: fileManager,
                         database: database,
+                        rows: probedRows,
                         framesURL: framesURL,
                         markerURL: markerURL,
                         recoveryURL: recoveryURL,
                         storeID: storeID
                     )
-                    return PreparedStore(database: database, storeID: storeID, migratedThisLaunch: false)
+                    return PreparedStore(
+                        database: database,
+                        storeID: storeID,
+                        migratedThisLaunch: false,
+                        framesDirectoryReconciled: reconciled
+                    )
                 }
 
                 let payload = try decodeLegacyManifest(at: manifestURL)
@@ -1082,23 +1098,31 @@ actor FrameStore {
                 storeID = try database.storeID
                 try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
                 try writeStoreMarker(storeID, to: markerURL)
-                return PreparedStore(database: database, storeID: storeID, migratedThisLaunch: false)
+                return PreparedStore(
+                    database: database,
+                    storeID: storeID,
+                    migratedThisLaunch: false,
+                    framesDirectoryReconciled: false
+                )
             }
         }
 
-        try reconcileOwnedFramesDirectory(
+        // Opening `FrameDatabase` ran `quick_check` on this connection. The
+        // legacy import changes rows, so only then are they read again.
+        let reconciled = try reconcileOwnedFramesDirectory(
             fileManager: fileManager,
             database: database,
+            rows: migratedThisLaunch ? nil : probedRows,
             framesURL: framesURL,
             markerURL: markerURL,
             recoveryURL: recoveryURL,
             storeID: storeID
         )
-        try database.quickCheck()
         return PreparedStore(
             database: database,
             storeID: storeID,
-            migratedThisLaunch: migratedThisLaunch
+            migratedThisLaunch: migratedThisLaunch,
+            framesDirectoryReconciled: reconciled
         )
     }
 
@@ -1212,18 +1236,21 @@ actor FrameStore {
         }
     }
 
+    /// Returns true when every row and file was checked, and false when the
+    /// whole directory was moved aside and rows may now lack payloads.
     private static func reconcileOwnedFramesDirectory(
         fileManager: FileManager,
         database: FrameDatabase,
+        rows knownRows: [FrameMetadata]?,
         framesURL: URL,
         markerURL: URL,
         recoveryURL: URL,
         storeID: String
-    ) throws {
+    ) throws -> Bool {
         try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
         let marker = try readStoreMarker(at: markerURL)
         let files = try payloadFiles(fileManager: fileManager, framesURL: framesURL, markerURL: markerURL)
-        let rows = try database.allMetadata()
+        let rows = try knownRows ?? database.allMetadata()
         if marker == storeID || (marker == nil && !rows.isEmpty) || (marker == nil && files.isEmpty) {
             var unusableFrameIDs = Set<UUID>()
             var unusableFiles: [URL] = []
@@ -1285,7 +1312,8 @@ actor FrameStore {
 
             let usableRows = rows.filter { !unusableFrameIDs.contains($0.id) }
             let knownFiles = Set(usableRows.flatMap { [$0.filename.rawValue, $0.thumbnailFilename.rawValue] })
-            let remainingFiles = try payloadFiles(
+            // Only quarantine changes the directory since it was listed.
+            let remainingFiles = unusableFiles.isEmpty ? files : try payloadFiles(
                 fileManager: fileManager,
                 framesURL: framesURL,
                 markerURL: markerURL
@@ -1302,7 +1330,7 @@ actor FrameStore {
             if marker != storeID {
                 try writeStoreMarker(storeID, to: markerURL)
             }
-            return
+            return true
         }
 
         _ = try createRecoveryBundle(
@@ -1313,6 +1341,7 @@ actor FrameStore {
         )
         try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
         try writeStoreMarker(storeID, to: markerURL)
+        return false
     }
 
     private static func readStoreMarker(at markerURL: URL) throws -> String? {

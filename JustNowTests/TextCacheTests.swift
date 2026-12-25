@@ -185,6 +185,33 @@ final class TextCacheTests: XCTestCase {
         XCTAssertEqual(timestamps.layout, extensionTimestamp.timeIntervalSince1970, accuracy: 0.000_001)
     }
 
+    func testBatchTimestampUpdateOnlyAdvancesExistingRows() async throws {
+        let cache = TextCache(directory: directory)
+        let stale = UUID()
+        let newer = UUID()
+        let unindexed = UUID()
+        let layout = makeLayout()
+        await cache.setText("stale", for: stale, timestamp: Date(timeIntervalSince1970: 100))
+        await cache.setSearchLayout(layout, for: stale, timestamp: Date(timeIntervalSince1970: 100))
+        await cache.setText("newer", for: newer, timestamp: Date(timeIntervalSince1970: 900))
+        await cache.setSearchLayout(layout, for: newer, timestamp: Date(timeIntervalSince1970: 900))
+
+        await cache.updateTimestamps([
+            stale: Date(timeIntervalSince1970: 500),
+            newer: Date(timeIntervalSince1970: 300),
+            unindexed: Date(timeIntervalSince1970: 700),
+        ])
+
+        let staleTimestamps = try cachedTimestamps(for: stale)
+        XCTAssertEqual(staleTimestamps.text, 500, accuracy: 0.000_001)
+        XCTAssertEqual(staleTimestamps.layout, 500, accuracy: 0.000_001)
+        let newerTimestamps = try cachedTimestamps(for: newer)
+        XCTAssertEqual(newerTimestamps.text, 900, accuracy: 0.000_001)
+        XCTAssertEqual(newerTimestamps.layout, 900, accuracy: 0.000_001)
+        let hasUnindexedRecord = await cache.hasCachedRecord(for: unindexed)
+        XCTAssertFalse(hasUnindexedRecord)
+    }
+
     /// Cancellation observed before a search enters SQLite must surface as a
     /// CancellationError and leave the connection usable for the next write.
     /// Native benchmarking separately exercises cancellation during a scan.
