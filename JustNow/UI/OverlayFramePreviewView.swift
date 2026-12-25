@@ -16,6 +16,12 @@ private struct ScaledFrameImageView: View {
     }
 }
 
+nonisolated private enum FrameImageLoad: Sendable {
+    case preview(CGImage)
+    /// The preview was late; draw the source image as before previews existed.
+    case fallback(CGImage)
+}
+
 struct FramePreviewView: View {
     let frame: StoredFrame
     let viewModel: OverlayViewModel
@@ -23,7 +29,12 @@ struct FramePreviewView: View {
     @Binding var textGrabBannerState: TextGrabBannerState
 
     @AppStorage(AppStorageKey.textGrabSoundEnabled) private var textGrabSoundEnabled: Bool = AppStorageDefault.textGrabSoundEnabled
+    @Environment(\.displayScale) private var displayScale
+    /// Display-sized preview of the frame; drawing it is a copy.
     @State private var image: CGImage?
+    /// Full-resolution source for text grab, crops and OCR.
+    @State private var fullImage: CGImage?
+    @State private var availableSize: CGSize = .zero
     @State private var loadedFrameID: UUID?
     @State private var isLoading = false
     @State private var showsDeferredLoadOverlay = false
@@ -32,6 +43,9 @@ struct FramePreviewView: View {
     @State private var loadOverlayTask: Task<Void, Never>?
 
     private let loadIndicatorDelay: Duration = .milliseconds(140)
+    /// Past this, today's lazily decoded full image stands in until the
+    /// preview is ready (a typical 5K preview takes about 0.1 s).
+    private let previewFallbackDelay: Duration = .milliseconds(200)
 
     private var shouldShowSearchHighlights: Bool {
         viewModel.isSearching && viewModel.hasSearchQuery
@@ -39,6 +53,19 @@ struct FramePreviewView: View {
 
     private var isShowingCurrentFrame: Bool {
         loadedFrameID == frame.id
+    }
+
+    /// The preview's backing pixels, so frames are decoded at the size drawn.
+    private var fittingPixelSize: CGSize {
+        CGSize(
+            width: (availableSize.width * displayScale).rounded(.down),
+            height: (availableSize.height * displayScale).rounded(.down)
+        )
+    }
+
+    private struct ImageLoadKey: Equatable {
+        let frameID: UUID
+        let fittingPixelSize: CGSize
     }
 
     private var searchHighlightLoadKey: String {
@@ -64,9 +91,9 @@ struct FramePreviewView: View {
                             }
                         }
                         .overlay {
-                            if isShowingCurrentFrame {
+                            if isShowingCurrentFrame, let fullImage {
                                 TextGrabSelectionOverlay(
-                                    image: image,
+                                    image: fullImage,
                                     viewModel: viewModel,
                                     soundEnabled: textGrabSoundEnabled,
                                     bannerState: $textGrabBannerState
@@ -106,7 +133,11 @@ struct FramePreviewView: View {
                     }
             }
         }
-        .task(id: frame.id) {
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { availableSize = $0 }
+        .task(id: ImageLoadKey(frameID: frame.id, fittingPixelSize: fittingPixelSize)) {
+            // Wait for layout; the size change restarts this task.
+            guard fittingPixelSize.width >= 1, fittingPixelSize.height >= 1 else { return }
             loadOverlayTask?.cancel()
             loadOverlayTask = nil
             isLoading = true
@@ -128,13 +159,31 @@ struct FramePreviewView: View {
             }
 
             do {
-                let loadedImage = try await frameBuffer.getFullImage(for: frame)
-                guard !Task.isCancelled else { return }
-                loadOverlayTask?.cancel()
-                loadOverlayTask = nil
-                image = loadedImage
-                loadedFrameID = frame.id
-                viewModel.setPresentedFrame(frame)
+                let buffer = frameBuffer
+                let frame = frame
+                let size = fittingPixelSize
+                let fallbackDelay = previewFallbackDelay
+                try await withThrowingTaskGroup(of: FrameImageLoad.self) { group in
+                    group.addTask {
+                        .preview(try await buffer.getPreviewImage(for: frame, fittingPixelSize: size))
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: fallbackDelay)
+                        return .fallback(try await buffer.getFullImage(for: frame))
+                    }
+                    while let load = try await group.next() {
+                        guard !Task.isCancelled else { return }
+                        switch load {
+                        case .preview(let preview):
+                            group.cancelAll()
+                            present(preview)
+                            return
+                        case .fallback(let source):
+                            present(source)
+                            fullImage = source
+                        }
+                    }
+                }
             } catch is CancellationError {
                 loadOverlayTask?.cancel()
                 loadOverlayTask = nil
@@ -144,6 +193,7 @@ struct FramePreviewView: View {
                 loadOverlayTask?.cancel()
                 loadOverlayTask = nil
                 image = nil
+                fullImage = nil
                 loadedFrameID = nil
                 loadFailed = true
                 viewModel.setPresentedFrame(nil)
@@ -152,28 +202,54 @@ struct FramePreviewView: View {
             guard !Task.isCancelled else { return }
             isLoading = false
             showsDeferredLoadOverlay = false
+            viewModel.setPreviewFittingPixelSize(fittingPixelSize)
+
+            guard loadedFrameID == frame.id, fullImage == nil,
+                  let source = try? await frameBuffer.getFullImage(for: frame),
+                  !Task.isCancelled else { return }
+            fullImage = source
         }
         .task(id: searchHighlightLoadKey) {
-            guard shouldShowSearchHighlights, isShowingCurrentFrame, let image else {
+            guard shouldShowSearchHighlights, isShowingCurrentFrame, image != nil else {
                 searchTextLayout = nil
                 return
             }
 
-            let layout = await frameBuffer.getSearchLayout(for: frame, image: image)
+            let layout = await frameBuffer.getSearchLayout(for: frame, image: fullImage)
             guard !Task.isCancelled else { return }
             searchTextLayout = layout
         }
     }
 
+    private func present(_ loadedImage: CGImage) {
+        loadOverlayTask?.cancel()
+        loadOverlayTask = nil
+        image = loadedImage
+        if loadedFrameID != frame.id {
+            fullImage = nil
+        }
+        loadedFrameID = frame.id
+        viewModel.setPresentedFrame(frame)
+    }
+
     private func fittedSize(for image: CGImage, in available: CGSize) -> CGSize {
         guard available.width > 0, available.height > 0 else { return .zero }
         let aspect = max(1, CGFloat(image.width)) / max(1, CGFloat(image.height))
+        let fitted: CGSize
         if available.width / available.height > aspect {
             let height = available.height
-            return CGSize(width: height * aspect, height: height)
+            fitted = CGSize(width: height * aspect, height: height)
+        } else {
+            let width = available.width
+            fitted = CGSize(width: width, height: width / aspect)
         }
-        let width = available.width
-        return CGSize(width: width, height: width / aspect)
+        // A preview decoded for this size draws 1:1 only at its exact pixel
+        // size; fitting can differ by a rounding pixel, which would resample.
+        let exact = CGSize(width: CGFloat(image.width) / displayScale, height: CGFloat(image.height) / displayScale)
+        if abs(exact.width - fitted.width) < 1, abs(exact.height - fitted.height) < 1 {
+            return exact
+        }
+        return fitted
     }
 }
 
