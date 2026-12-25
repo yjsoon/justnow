@@ -262,15 +262,15 @@ final class TextCacheTests: XCTestCase {
     /// and a text write that bypasses TextCache (an older app version, or
     /// another connection) voids the index until it is rebuilt.
     func testPrefixIndexResumesInterruptedBuildAndRebuildsAfterOutsideWrite() async throws {
-        let (even, odd) = await seedPrefixFrames(in: TextCache(directory: directory, usesPrefixIndex: false))
-        let ready = await TextCache(directory: directory, usesPrefixIndex: true).waitForPrefixIndexForTesting()
-        XCTAssertTrue(ready)
-
+        let interrupted = TextCache(directory: directory, usesPrefixIndex: false)
+        let (even, odd) = await seedPrefixFrames(in: interrupted)
+        await interrupted.setPrefixIndexBatchLimitForTesting(1)
+        await interrupted.setPrefixIndexEnabled(true)
+        let finished = await interrupted.waitForPrefixIndexForTesting()
+        XCTAssertFalse(finished)
         let connection = try openTestDatabase()
-        XCTAssertEqual(sqlite3_exec(connection, """
-            UPDATE frame_text_prefix_state SET built_through = 400, complete = 0;
-            DELETE FROM frame_text_prefix_fts WHERE rowid > 400;
-            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(prefixState(connection).hasSuffix(",0"), true)
+        XCTAssertNotEqual(prefixState(connection), "-1,0", "One batch must be committed before the stop")
         sqlite3_close(connection)
         let resumed = TextCache(directory: directory, usesPrefixIndex: true)
         try await assertPrefixQueries(resumed, even: even, odd: odd)
@@ -446,6 +446,141 @@ final class TextCacheTests: XCTestCase {
 
         let after = try await cache.searchFrameIDs(matching: "zu")
         XCTAssertEqual(after, [replacement])
+    }
+
+    /// One connection removes the index while another still expects it; the
+    /// second must keep writing, pruning and clearing.
+    func testIndexRemovedByAnotherConnectionNeverBlocksData() async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
+        let kept = UUID()
+        let stale = UUID()
+        await cache.setText("kappa", for: kept)
+        await cache.setText("kilo", for: stale)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        let other = TextCache(directory: directory, usesPrefixIndex: false)
+        var remaining = -1
+        for _ in 0..<100 {
+            remaining = try prefixSchemaObjectCount()
+            if remaining == 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(remaining, 0)
+        _ = await other.count
+
+        let added = UUID()
+        await cache.setText("kappa", for: added)
+        let written = try await cache.searchFrameIDs(matching: "ka")
+        XCTAssertEqual(written, [kept, added], "OCR write")
+        await cache.prune(keepingFrameIDs: [kept, added])
+        let pruned = try await cache.searchFrameIDs(matching: "k")
+        XCTAssertEqual(pruned, [kept, added], "prune")
+        try await cache.clear()
+        let cleared = await cache.count
+        XCTAssertEqual(cleared, 0, "Clear")
+    }
+
+    /// An older version's FTS repair rewrites frame_text_fts with new rowids
+    /// and fires no trigger, so a reopened index must not resolve its hits
+    /// through the renumbered rows.
+    func testReopenRebuildsIndexAfterOlderVersionRepairRenumbersRows() async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
+        var expected: [String: UUID] = [:]
+        let words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        var ids: [UUID] = []
+        for word in words {
+            let id = UUID()
+            ids.append(id)
+            await cache.setText(word, for: id)
+            expected[word] = id
+        }
+        // Churn moves rows to new rowids and leaves gaps.
+        await cache.setText("alpha", for: ids[0])
+        await cache.setText("charlie", for: ids[2])
+        await cache.removeText(for: ids[3])
+        expected["delta"] = nil
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+
+        // main's repairIndexIfNeeded, verbatim.
+        let connection = try openTestDatabase()
+        XCTAssertEqual(sqlite3_exec(connection, """
+            DELETE FROM frame_text_fts;
+            INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+
+        let reopened = TextCache(directory: directory, usesPrefixIndex: true)
+        for (word, id) in expected {
+            let hits = try await reopened.searchFrameIDs(matching: String(word.prefix(2)))
+            XCTAssertEqual(hits, [id], "before validation: \(word)")
+        }
+        let rebuilt = await reopened.waitForPrefixIndexForTesting()
+        XCTAssertTrue(rebuilt)
+        let searchesBefore = await reopened.prefixIndexSearchCountForTesting()
+        for (word, id) in expected {
+            let hits = try await reopened.searchFrameIDs(matching: String(word.prefix(2)))
+            XCTAssertEqual(hits, [id], "after validation: \(word)")
+        }
+        let searchesAfter = await reopened.prefixIndexSearchCountForTesting()
+        XCTAssertEqual(searchesAfter - searchesBefore, expected.count)
+    }
+
+    private func prefixState(_ connection: OpaquePointer) -> String {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        sqlite3_prepare_v2(connection, "SELECT built_through || ',' || complete FROM frame_text_prefix_state;", -1, &statement, nil)
+        guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { return "none" }
+        return String(cString: text)
+    }
+
+    /// An older version writes through a plain connection; the triggers must
+    /// void the index on each kind of write and empty it on Clear.
+    func testTriggersVoidIndexOnOlderVersionWritesAndEmptyItOnClear() async throws {
+        let cache = TextCache(directory: directory, usesPrefixIndex: true)
+        let first = UUID()
+        let second = UUID()
+        await cache.setText("kappa", for: first)
+        await cache.setText("kilo", for: second)
+        let complete = "\(Int64.max),1"
+
+        for write in [
+            "UPDATE frame_text SET text = 'lima' WHERE frame_id = '\(first.uuidString)';",
+            "DELETE FROM frame_text WHERE frame_id = '\(first.uuidString)';",
+            "INSERT INTO frame_text(frame_id, timestamp, text) VALUES ('\(UUID().uuidString)', 0, 'mike');"
+        ] {
+            await cache.setPrefixIndexEnabled(false)
+            await cache.setPrefixIndexEnabled(true)
+            let ready = await cache.waitForPrefixIndexForTesting()
+            XCTAssertTrue(ready)
+            let connection = try openTestDatabase()
+            XCTAssertEqual(prefixState(connection), complete)
+            XCTAssertEqual(sqlite3_exec(connection, write, nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(prefixState(connection), "-1,0", write)
+            sqlite3_close(connection)
+        }
+
+        await cache.setPrefixIndexEnabled(false)
+        await cache.setPrefixIndexEnabled(true)
+        let ready = await cache.waitForPrefixIndexForTesting()
+        XCTAssertTrue(ready)
+        let connection = try openTestDatabase()
+        defer { sqlite3_close(connection) }
+        // main's clear(), verbatim.
+        XCTAssertEqual(sqlite3_exec(connection, """
+            BEGIN IMMEDIATE;
+            DELETE FROM frame_search_layout;
+            DELETE FROM frame_text_fts;
+            INSERT INTO frame_text_fts(frame_text_fts) VALUES('rebuild');
+            DELETE FROM frame_text;
+            COMMIT;
+            """, nil, nil, nil), SQLITE_OK)
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        sqlite3_prepare_v2(connection, "SELECT COUNT(*) FROM frame_text_prefix_fts;", -1, &statement, nil)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(statement, 0), 0, "An older version's Clear must leave no indexed words")
     }
 
     func testMissingPrefixIndexTableNeverBlocksData() async throws {
