@@ -888,8 +888,11 @@ actor TextCache {
             }
         }
         // Rebuilt by the caller's next loadFTSFrameIDs() or by search misses.
+        // Drop the version too: a search may already have loaded an empty
+        // map, and this connection's writes do not bump PRAGMA data_version.
         frameIDsByFTSRowID = [:]
         ftsRowIDsByFrameID = [:]
+        ftsMapDataVersion = nil
 
         Self.logger.info("Migrated \(legacy.count) legacy OCR cache entries into SQLite")
     }
