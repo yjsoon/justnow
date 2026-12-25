@@ -4,12 +4,13 @@
 //
 
 import CoreGraphics
-import CoreImage
 
 nonisolated struct PerceptualHash {
-    // Cache the colourspace across calls; per-call construction is wasteful on
-    // a per-frame hot path.
-    private static let grayColorSpace = CGColorSpaceCreateDeviceGray()
+    private static let side = 8
+    private static let fallbackColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    /// BGRX, one byte per channel.
+    private static let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue
+        | CGBitmapInfo.byteOrder32Little.rawValue
 
     /// Compute a 64-bit perceptual hash from a CGImage
     /// Uses average hash algorithm: resize to 8x8, convert to grayscale, threshold by mean
@@ -19,36 +20,42 @@ nonisolated struct PerceptualHash {
     static func compute(from cgImage: CGImage) async -> UInt64 {
         guard !Task.isCancelled else { return 0 }
 
-        // Create an 8x8 grayscale bitmap context
-        let width = 8
-        let height = 8
-        var pixelData = [UInt8](repeating: 0, count: width * height)
+        // Downsample in the image's own RGB colour space and take luma from
+        // the 64 result pixels. Drawing into any other colour space (such as
+        // DeviceGray) makes CoreGraphics colour-convert every source pixel
+        // before it downsamples, which costs ~10-35 ms per screen capture.
+        let pixelCount = side * side
+        var luma = [UInt8](repeating: 0, count: pixelCount)
+        let drew = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: pixelCount * 4) { buffer in
+            buffer.initialize(repeating: 0)
+            let sourceSpace = cgImage.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
+            guard let context = makeContext(buffer, space: sourceSpace ?? fallbackColorSpace)
+                ?? makeContext(buffer, space: fallbackColorSpace) else {
+                return false
+            }
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
 
-        guard let context = CGContext(
-            data: &pixelData,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width,
-            space: grayColorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            return 0
+            for index in 0..<pixelCount {
+                let blue = UInt32(buffer[index * 4])
+                let green = UInt32(buffer[index * 4 + 1])
+                let red = UInt32(buffer[index * 4 + 2])
+                // Rec. 709 weights scaled to sum to 256, so grey stays exact.
+                luma[index] = UInt8((54 * red + 183 * green + 19 * blue) >> 8)
+            }
+            return true
         }
-
-        // Draw the image scaled to 8x8
-        context.interpolationQuality = .low
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard drew else { return 0 }
 
         // Calculate mean
-        let sum = pixelData.reduce(0) { $0 + Int($1) }
-        let mean = UInt8(sum / (width * height))
+        let sum = luma.reduce(0) { $0 + Int($1) }
+        let mean = UInt8(sum / pixelCount)
 
         guard !Task.isCancelled else { return 0 }
 
         // Build hash: 1 if pixel > mean, else 0
         var hash: UInt64 = 0
-        for (index, pixel) in pixelData.enumerated() {
+        for (index, pixel) in luma.enumerated() {
             if pixel > mean {
                 hash |= (1 << index)
             }
@@ -67,6 +74,21 @@ nonisolated struct PerceptualHash {
         }
 
         return hash
+    }
+
+    private static func makeContext(
+        _ buffer: UnsafeMutableBufferPointer<UInt8>,
+        space: CGColorSpace
+    ) -> CGContext? {
+        CGContext(
+            data: buffer.baseAddress,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: space,
+            bitmapInfo: bitmapInfo
+        )
     }
 
     /// Calculate Hamming distance between two hashes
