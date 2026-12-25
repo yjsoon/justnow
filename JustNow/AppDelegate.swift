@@ -48,13 +48,21 @@ nonisolated enum RecentTimelineWindow: Double, CaseIterable, Identifiable {
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
-    private static let didRequestNativeScreenRecordingKey = "didRequestNativeScreenRecordingAccess"
+    private static let didRequestNativeScreenRecordingKey = WatchPermissions.didRequestScreenRecordingKey
 
     private var isRunningUnderXCTest: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
     private var statusItemController: StatusItemController!
+    private var watchController: WatchController?
+    private var watchStartTask: Task<Void, Never>?
+    /// What the running Watch was started with, to notice a change in Settings.
+    private var appliedWatchSettings: WatchSettings?
+    private var watchRestartTask: Task<Void, Never>?
+    /// Nil until a new install has picked a mode; nothing runs before that.
+    private var launchMode: AppMode?
+    private let modeChooser = ModeChooserWindowController()
     private var captureCoordinator: CaptureCoordinator!
     private var frameBuffer: FrameBuffer?
     private var overlayController: OverlayWindowController?
@@ -201,16 +209,93 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
 
         migrateLegacyDefaultSettingsIfNeeded()
         DiagnosticsLog.shared.logSessionStart()
-        setupStatusItem()
-        registerHotKeys()
-        setupCapture()
-        setupTimers()
+        if let mode = AppMode.stored() {
+            start(mode)
+        } else {
+            DiagnosticsLog.shared.log("App", "First launch: asking which mode to run in")
+            modeChooser.show(
+                onChoice: { [weak self] in self?.start($0) },
+                onCancel: { [weak self] in self?.terminateFromRunLoop() }
+            )
+        }
+    }
+
+    /// Runs the parts of JustNow the mode calls for. Watch on its own never
+    /// opens the history store, starts capture or runs rewind's permission flow.
+    private func start(_ mode: AppMode) {
+        launchMode = mode
+        settingsContext.launchMode = mode
+        settingsContext.watchEndpointStatus = { [weak self] in self?.watchController?.endpointStatus }
+        DiagnosticsLog.shared.log("App", "Mode: \(mode.rawValue)")
+        setupStatusItem(mode: mode)
         setupObservers()
-        setupInputMonitor()
-        setupSleepWakeObservers()
+        if mode.keepsHistory {
+            registerHotKeys()
+            setupCapture()
+            setupTimers()
+            setupInputMonitor()
+            setupSleepWakeObservers()
+        }
+        if mode.watchesPrompts {
+            startWatch(rewindIsRunning: mode.keepsHistory)
+        }
+    }
+
+    /// Watch's settings as this launch runs them: the mode decides whether
+    /// Watch is on, and a change to it waits for a relaunch.
+    private func currentWatchSettings() -> WatchSettings {
+        var settings = WatchSettings.load()
+        settings.isEnabled = true
+        return settings
+    }
+
+    /// Settings apply as they change. Restarting forgets which prompts were
+    /// already reported, so a prompt on screen at that moment alerts again.
+    private func restartWatchIfSettingsChanged() {
+        guard let launchMode, launchMode.watchesPrompts,
+              let appliedWatchSettings, currentWatchSettings() != appliedWatchSettings else { return }
+        watchRestartTask?.cancel()
+        // Wait out typing in a text field, so each keystroke is not a restart.
+        watchRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled,
+                  self.currentWatchSettings() != self.appliedWatchSettings else { return }
+            DiagnosticsLog.shared.log("Watch", "Settings changed; restarting")
+            self.watchStartTask?.cancel()
+            self.watchController?.stop()
+            self.watchController = nil
+            self.startWatch(rewindIsRunning: launchMode.keepsHistory)
+        }
+    }
+
+    private func startWatch(rewindIsRunning: Bool) {
+        WatchSettings.ensureNtfyTopics()
+        let settings = currentWatchSettings()
+        appliedWatchSettings = settings
+        statusItemController.setWatchStatus(.current)
+        watchStartTask = Task { @MainActor [weak self] in
+            await WatchPermissions.requestIfNeeded(
+                rewindIsRunning: rewindIsRunning,
+                wantsScreenshots: settings.includesScreenshot
+            )
+            guard let self, !Task.isCancelled else { return }
+            if !rewindIsRunning {
+                // Rewind starts updates once capture works. Watch on its own
+                // starts them here, after macOS's prompts, so Sparkle's first
+                // question does not land on top of them.
+                self.startUpdaterIfNeeded()
+            }
+            self.watchController = WatchController.startIfEnabled(
+                settings: settings,
+                onStatusChange: { [weak self] in self?.statusItemController?.setWatchStatus($0) }
+            )
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        watchRestartTask?.cancel()
+        watchStartTask?.cancel()
+        watchController?.stop()
         memoryPressureMonitor?.cancelWithoutWaiting()
         appNapPreventer.stopActivity()
         capturePolicyTimer?.invalidate()
@@ -295,6 +380,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         // While the overlay is open JustNow has a Dock icon; clicking it should
         // return to the overlay rather than open Settings over it.
         guard !isOverlayVisible else { return true }
+        guard launchMode != nil else {
+            modeChooser.bringToFront()
+            return false
+        }
         // Reopening JustNow is an explicit return from System Settings.
         ScreenRecordingSettingsGuide.shared.close(.reopen)
         // During Screen Recording setup, reopening JustNow means returning from
@@ -334,7 +423,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         )
     }
 
-    private func setupStatusItem() {
+    private func setupStatusItem(mode: AppMode) {
         statusItemController = StatusItemController(
             actions: StatusItemControllerActions(
                 showTimeline: { [weak self] in self?.showOverlay() },
@@ -344,8 +433,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 quitApp: { [weak self] in self?.quitApp() },
                 showScreenRecordingHelp: { [weak self] in self?.showScreenRecordingHelp() },
                 relaunch: { [weak self] in self?.relaunchApp() },
+                showAccessibilitySettings: { WatchPermissions.openAccessibilitySettings() },
                 menuWillOpen: { [weak self] in self?.handleStatusMenuWillOpen() }
-            )
+            ),
+            mode: mode
         )
         statusItemController.setVisible(showMenuBarIcon)
     }
@@ -534,7 +625,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         case .requestedThisLaunch where didAskMacOS:
             // macOS shows nothing when it already holds a Deny, so fall back to
             // JustNow's alert unless its prompt actually appears.
-            guard await Self.nativeScreenRecordingPromptAppeared() else {
+            guard await NativePermissionPrompt.appeared() else {
                 guard !Task.isCancelled else { return }
                 DiagnosticsLog.shared.log("Permission", "Native Screen Recording prompt did not appear")
                 presentPermissionAlert(status: .awaitingPermission)
@@ -554,20 +645,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         case .deniedPreviously:
             presentPermissionAlert(status: .noPermission)
         }
-    }
-
-    /// Polls for macOS's Screen Recording prompt, which runs in its own
-    /// `universalAccessAuthWarn` process. Window owners are readable without
-    /// Screen Recording permission.
-    private static func nativeScreenRecordingPromptAppeared() async -> Bool {
-        for _ in 0..<10 {
-            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-            if windows.contains(where: { $0[kCGWindowOwnerName as String] as? String == "universalAccessAuthWarn" }) {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        return false
     }
 
     private func startCaptureForGrantedLaunchPermission(allowPermissionRetry: Bool = true) async {
@@ -657,6 +734,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 self.updateCapturePolicy()
                 await self.updateRetentionPolicyIfNeeded()
                 self.statusItemController?.setVisible(self.showMenuBarIcon)
+                self.restartWatchIfSettingsChanged()
             }
         }
 
@@ -1145,6 +1223,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         // Opening the menu bar menu is an explicit return to JustNow, though it
         // does not activate the app.
         ScreenRecordingSettingsGuide.shared.close(.statusMenu)
+        if launchMode?.watchesPrompts == true {
+            statusItemController?.setWatchStatus(.current)
+        }
+        guard launchMode?.keepsHistory == true else { return }
         updateFrameCountMenuItem()
         updatePauseMenuItem()
         updatePermissionHelpMenuItem()

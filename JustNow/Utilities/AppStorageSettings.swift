@@ -28,6 +28,9 @@ enum AppStorageKey {
     nonisolated static let recentDetailMemoryMiB = "recentDetailMemoryMiB"
     /// Keeps an extra search index for faster first keystrokes.
     nonisolated static let fasterSearchEnabled = "fasterSearchEnabled"
+    /// Whether screen history is kept. Unset until a new install picks a mode;
+    /// see `AppMode`. Its partner is `WatchSettings.Key.isEnabled`.
+    nonisolated static let rewindEnabled = "rewindEnabled"
 }
 
 enum RewindDragAction: String, CaseIterable, Identifiable {
@@ -222,7 +225,7 @@ nonisolated enum CaptureIntervalSetting {
 }
 
 nonisolated enum AppSettingsMigration {
-    private static let currentVersion = 1
+    private static let currentVersion = 2
     private static let legacyCaptureInterval = 0.5
     private static let legacyRecentTimelineWindowSeconds = 300.0
 
@@ -234,11 +237,12 @@ nonisolated enum AppSettingsMigration {
     }
 
     static func migrateIfNeeded(defaults: UserDefaults, existingInstall: Bool) {
-        guard defaults.integer(forKey: AppStorageKey.settingsMigrationVersion) < currentVersion else {
+        let version = defaults.integer(forKey: AppStorageKey.settingsMigrationVersion)
+        guard version < currentVersion else {
             return
         }
 
-        if existingInstall {
+        if version < 1, existingInstall {
             if defaults.object(forKey: AppStorageKey.captureInterval) == nil {
                 defaults.set(legacyCaptureInterval, forKey: AppStorageKey.captureInterval)
             }
@@ -248,6 +252,12 @@ nonisolated enum AppSettingsMigration {
                     forKey: AppStorageKey.recentTimelineWindowSeconds
                 )
             }
+        }
+
+        // Installs from before modes existed keep rewinding. A new install
+        // leaves this unset, which is what makes first launch ask.
+        if existingInstall, defaults.object(forKey: AppStorageKey.rewindEnabled) == nil {
+            defaults.set(true, forKey: AppStorageKey.rewindEnabled)
         }
 
         defaults.set(currentVersion, forKey: AppStorageKey.settingsMigrationVersion)

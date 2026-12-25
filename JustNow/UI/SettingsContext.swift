@@ -9,6 +9,10 @@ import Sparkle
 @MainActor
 @Observable
 final class SettingsContext {
+    /// The mode this launch runs in. A different saved mode waits for a relaunch.
+    var launchMode: AppMode = .rewind
+    /// The local endpoint's state, or nil while it is off or Watch is not running.
+    @ObservationIgnored var watchEndpointStatus: @MainActor () -> WatchEndpointStatus? = { nil }
     var frameBuffer: FrameBuffer?
     var launchAtLoginManager: LaunchAtLoginManager? {
         didSet { refreshLaunchAtLoginState() }
