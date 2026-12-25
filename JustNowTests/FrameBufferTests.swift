@@ -186,9 +186,12 @@ final class FrameBufferTests: XCTestCase {
         await repository.waitForFullImageInvocation()
         _ = await buffer.respondToMemoryPressure(.critical)
         await repository.resumeSuspendedFullImage()
-        _ = await firstLoad.value
-        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
+        let cancelledLoad = await firstLoad.value
+        XCTAssertNil(cancelledLoad, "Pressure must cancel the in-flight preview")
+        let requestsBeforeReload = await repository.fullImageRequests()
+        XCTAssertEqual(requestsBeforeReload, [frame.id], "A load cancelled by pressure must not be retried")
 
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         let requests = await repository.fullImageRequests()
         XCTAssertEqual(requests, [frame.id, frame.id])
     }

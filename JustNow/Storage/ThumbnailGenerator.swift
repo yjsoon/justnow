@@ -93,20 +93,26 @@ nonisolated enum ImageEncoder {
         return data as Data
     }
 
-    /// ImageIO's hardware JPEG decoder leaves each decoded frame in a surface
-    /// that macOS reclaims lazily, so scrubbing through 5K frames held over
-    /// 1 GB of freed surfaces. Software decode frees as it goes at about the
-    /// same speed. This key is undocumented; where it is ignored, ImageIO
-    /// keeps its default decoder.
-    private static let decodeOptions = [
-        "kCGImageSourceUseHardwareAcceleration" as CFString: false
-    ] as CFDictionary
-
-    /// Decode JPEG data to CGImage. The image decodes lazily when first drawn.
+    /// Decode JPEG data to CGImage.
     static func cgImage(from jpegData: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
             return nil
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, decodeOptions)
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    /// Overlay preview renders only. ImageIO's hardware JPEG decoder leaves
+    /// each decoded frame in a surface that macOS reclaims lazily, so
+    /// rendering previews while scrubbing 5K frames held over 1 GB of freed
+    /// surfaces. Software decode frees as it goes at about the same speed.
+    /// The key is undocumented, so if ImageIO rejects it this falls back to
+    /// the default decode; storage, OCR and quarantine keep `cgImage(from:)`.
+    static func previewSourceImage(from jpegData: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
+            return nil
+        }
+        let softwareDecode = ["kCGImageSourceUseHardwareAcceleration" as CFString: false] as CFDictionary
+        return CGImageSourceCreateImageAtIndex(source, 0, softwareDecode)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 }

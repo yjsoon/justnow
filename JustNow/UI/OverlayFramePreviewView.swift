@@ -89,9 +89,10 @@ struct FramePreviewView: View {
                             }
                         }
                         .overlay {
-                            if isShowingCurrentFrame, let fullImage {
+                            if isShowingCurrentFrame {
                                 TextGrabSelectionOverlay(
-                                    image: fullImage,
+                                    image: image,
+                                    loadSourceImage: loadSourceImageForGrab,
                                     viewModel: viewModel,
                                     soundEnabled: textGrabSoundEnabled,
                                     bannerState: $textGrabBannerState
@@ -191,12 +192,24 @@ struct FramePreviewView: View {
             if case .failure(let error) = result {
                 loadOverlayTask?.cancel()
                 loadOverlayTask = nil
-                guard !(error is CancellationError) else { return }
-                image = nil
-                fullImage = nil
-                loadedFrameID = nil
-                loadFailed = true
-                viewModel.setPresentedFrame(nil)
+                // Invalidation (such as memory pressure) cancels the shared
+                // render without retrying it; draw the source as before.
+                let source = error is CancellationError
+                    ? try? await buffer.getFullImage(for: frame)
+                    : nil
+                guard !Task.isCancelled else { return }
+                if let source {
+                    if sequence > presentedSequence {
+                        present(source, for: frame, sequence: sequence, isPreview: false)
+                    }
+                    if loadedFrameID == frame.id { fullImage = source }
+                } else {
+                    image = nil
+                    fullImage = nil
+                    loadedFrameID = nil
+                    loadFailed = true
+                    viewModel.setPresentedFrame(nil)
+                }
             }
             loadOverlayTask?.cancel()
             loadOverlayTask = nil
@@ -221,6 +234,16 @@ struct FramePreviewView: View {
             guard !Task.isCancelled else { return }
             searchTextLayout = layout
         }
+    }
+
+    /// Text grab and region crops use source pixels. The view preloads them,
+    /// but a failed or late preload is retried here when the user drags.
+    private func loadSourceImageForGrab() async -> CGImage? {
+        let frame = frame
+        if loadedFrameID == frame.id, let fullImage { return fullImage }
+        guard let source = try? await frameBuffer.getFullImage(for: frame) else { return nil }
+        if loadedFrameID == frame.id { fullImage = source }
+        return source
     }
 
     private func present(_ loadedImage: CGImage, for frame: StoredFrame, sequence: Int, isPreview: Bool) {

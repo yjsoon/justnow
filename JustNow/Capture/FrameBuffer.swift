@@ -1296,7 +1296,7 @@ class FrameBuffer {
             // Prefetch renders at its own lower priority; awaiting from the
             // preview escalates it.
             let task = Task.detached(priority: Task.currentPriority) {
-                let source = try await repository.loadFullImage(id: frameID)
+                let source = try await repository.loadPreviewSourceImage(id: frameID)
                 try await limiter.acquire()
                 let preview = Task.isCancelled
                     ? nil
@@ -1336,10 +1336,9 @@ class FrameBuffer {
                 cachedPreviewFrameIDs.insert(frameID)
             }
         }
-        if case .failure(let error) = result, error is CancellationError, !Task.isCancelled {
-            // Invalidation cancelled the shared load, not this caller.
-            return try await loadPreviewImage(for: frame, fittingPixelSize: fittingPixelSize)
-        }
+        // A load cancelled by invalidation (memory pressure, prune, clear) is not
+        // retried here: prefetch must not decode again straight after pressure,
+        // and the overlay falls back to the full image for its own frame.
         return try result.get()
     }
 

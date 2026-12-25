@@ -139,7 +139,11 @@ enum ScreenshotCursor {
 }
 
 struct TextGrabSelectionOverlay: View {
+    /// The image as drawn, which sets the selection geometry. It may be a
+    /// display-sized preview of the frame.
     let image: CGImage
+    /// Full-resolution source pixels for the crop, loaded when a drag ends.
+    let loadSourceImage: @MainActor () async -> CGImage?
     let viewModel: OverlayViewModel
     let soundEnabled: Bool
     @Binding var bannerState: TextGrabBannerState
@@ -294,38 +298,55 @@ struct TextGrabSelectionOverlay: View {
     /// reveal-in-Finder) is the only feedback, mirroring ⌘S on the full
     /// frame. The arm flag has already been cleared by the caller.
     private func beginRegionScreenshot(for selectionRect: CGRect, displayedImageRect: CGRect) {
-        guard let cropRect = TextGrabGeometry.cropRect(
-            for: selectionRect,
-            displayedImageRect: displayedImageRect,
-            imageSize: CGSize(width: image.width, height: image.height),
-            paddingFraction: 0
-        ), let croppedImage = image.cropping(to: cropRect) else {
+        selectionTask?.cancel()
+        selectionTask = Task {
+            let croppedImage = await croppedSourceImage { sourceSize in
+                TextGrabGeometry.cropRect(
+                    for: selectionRect,
+                    displayedImageRect: displayedImageRect,
+                    imageSize: sourceSize,
+                    paddingFraction: 0
+                )
+            }
+            guard !Task.isCancelled else { return }
             self.selectionRect = nil
-            updateBanner(.failed, resetAfter: .seconds(2.4))
-            return
+            guard let croppedImage else {
+                updateBanner(.failed, resetAfter: .seconds(2.4))
+                return
+            }
+            viewModel.saveCroppedScreenshot(image: croppedImage)
         }
+    }
 
-        self.selectionRect = nil
-        viewModel.saveCroppedScreenshot(image: croppedImage)
+    /// Crops the full-resolution source. The selection's displayed geometry
+    /// maps onto the source because the drawn image has the source's aspect.
+    private func croppedSourceImage(_ cropRect: (CGSize) -> CGRect?) async -> CGImage? {
+        guard let source = await loadSourceImage(),
+              let rect = cropRect(CGSize(width: source.width, height: source.height)) else { return nil }
+        return source.cropping(to: rect)
     }
 
     private func beginTextGrab(for selectionRect: CGRect, displayedImageRect: CGRect) {
-        guard let cropRect = TextGrabGeometry.cropRect(
-            for: selectionRect,
-            displayedImageRect: displayedImageRect,
-            imageSize: CGSize(width: image.width, height: image.height)
-        ), let croppedImage = image.cropping(to: cropRect) else {
-            self.selectionRect = nil
-            updateBanner(.failed, resetAfter: .seconds(2.4))
-            return
-        }
-
         selectionTask?.cancel()
         isProcessing = true
         updateScreenshotCursor(isInsideImage: false, isEnabled: false)
         updateBanner(.processing)
 
         selectionTask = Task {
+            let croppedImage = await croppedSourceImage { sourceSize in
+                TextGrabGeometry.cropRect(
+                    for: selectionRect,
+                    displayedImageRect: displayedImageRect,
+                    imageSize: sourceSize
+                )
+            }
+            guard !Task.isCancelled else { return }
+            guard let croppedImage else {
+                self.selectionRect = nil
+                self.isProcessing = false
+                updateBanner(.failed, resetAfter: .seconds(2.4))
+                return
+            }
             let text = await TextRecognitionManager.extractText(from: croppedImage, mode: .selection)
             guard !Task.isCancelled else { return }
 
