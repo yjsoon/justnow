@@ -55,6 +55,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     }
 
     private var statusItemController: StatusItemController!
+    private var watchController: WatchController?
     private var captureCoordinator: CaptureCoordinator!
     private var frameBuffer: FrameBuffer?
     private var overlayController: OverlayWindowController?
@@ -208,9 +209,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         setupObservers()
         setupInputMonitor()
         setupSleepWakeObservers()
+        watchController = WatchController.startIfEnabled()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        watchController?.stop()
         memoryPressureMonitor?.cancelWithoutWaiting()
         appNapPreventer.stopActivity()
         capturePolicyTimer?.invalidate()
