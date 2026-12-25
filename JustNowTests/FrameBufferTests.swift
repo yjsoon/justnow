@@ -697,7 +697,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(finalWrites, baselineWrites + 1)
         let hits = try await buffer.textCache.searchFrameIDs(
             matching: "checkpoint",
-            limit: 10,
             since: base.addingTimeInterval(34)
         )
         XCTAssertEqual(hits, [promoted.frame.id])
@@ -736,7 +735,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(finalWrites, baselineWrites + 1)
         let hits = try await buffer.textCache.searchFrameIDs(
             matching: "promotion",
-            limit: 10,
             since: base.addingTimeInterval(4)
         )
         XCTAssertEqual(hits, [volatile.frame.id])
@@ -1026,7 +1024,6 @@ final class FrameBufferTests: XCTestCase {
         )
         let recentHits = try await buffer.textCache.searchFrameIDs(
             matching: "first OCR",
-            limit: 10,
             since: base.addingTimeInterval(4)
         )
         XCTAssertTrue(cached)
@@ -1165,7 +1162,7 @@ final class FrameBufferTests: XCTestCase {
                 words: []
             )
         ])
-        let originalHits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+        let originalHits = try await cache.searchFrameIDs(matching: "anchor")
         XCTAssertEqual(originalHits, [frame.id])
 
         // Hold the real cache actor in a query so the writer can pass its
@@ -1207,7 +1204,7 @@ final class FrameBufferTests: XCTestCase {
         }
         defer { Task { await cache.setQueryProgressHookForTesting(nil) } }
         let blockedQuery = Task {
-            try await cache.searchFrameIDs(matching: "京都", limit: 10)
+            try await cache.searchFrameIDs(matching: "京都")
         }
         await fulfillment(of: [queryEntered], timeout: 2)
 
@@ -1250,19 +1247,19 @@ final class FrameBufferTests: XCTestCase {
 
         XCTAssertFalse(published, "A cancelled or pruning-fenced caller must not publish its result")
         XCTAssertTrue(buffer.containsFrame(id: frame.id))
-        let hits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+        let hits = try await cache.searchFrameIDs(matching: "anchor")
         let restoredLayout = await cache.getSearchLayout(for: frame.id)
         XCTAssertEqual(hits, [frame.id], "Cancellation or provisional pruning must not delete a current frame's index")
         XCTAssertEqual(restoredLayout?.lines.first?.text, writeLayout ? "anchor refreshed" : "anchor original")
         if !writeLayout {
-            let refreshedHits = try await cache.searchFrameIDs(matching: "refreshed", limit: 10)
+            let refreshedHits = try await cache.searchFrameIDs(matching: "refreshed")
             XCTAssertEqual(refreshedHits, [frame.id], "The queued write must have committed")
         }
         if let repository = pruningRepository {
             await repository.resumeSuspendedPrune()
             await pendingPrune?.value
             XCTAssertEqual(buffer.getTimelineEntries().map(\.span.id), [try XCTUnwrap(retainedSpanID)])
-            let retainedHits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+            let retainedHits = try await cache.searchFrameIDs(matching: "anchor")
             XCTAssertEqual(retainedHits, [frame.id])
         }
     }
@@ -2242,7 +2239,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertFalse(buffer.containsFrame(id: oldEntry.frame.id))
         let oldTextCached = await buffer.textCache.hasCachedText(for: oldEntry.frame.id)
         XCTAssertFalse(oldTextCached, "Committed payload removal must evict the OCR row")
-        let oldMatches = try await buffer.textCache.searchFrameIDs(matching: "phantom", limit: 10)
+        let oldMatches = try await buffer.textCache.searchFrameIDs(matching: "phantom")
         XCTAssertTrue(oldMatches.isEmpty)
         let staleWriteAccepted = await buffer.cacheOCRTextIfCurrent("phantom stale write", for: oldEntry.frame)
         XCTAssertFalse(staleWriteAccepted)
@@ -2261,7 +2258,7 @@ final class FrameBufferTests: XCTestCase {
             )
             XCTAssertTrue(replacementCached)
             let replacementMatches = try await buffer.textCache.searchFrameIDs(
-                matching: "replacement", limit: 10
+                matching: "replacement"
             )
             XCTAssertEqual(replacementMatches, [replacement.frame.id])
         }
@@ -2318,7 +2315,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(reopened.knownDisplays().map(\.name), ["A", "B"])
         let matches = try await reopened.textCache.searchFrameIDs(
             matching: "logical recency",
-            limit: 10,
             since: base.addingTimeInterval(1.5)
         )
         XCTAssertEqual(matches, [frameAID])
@@ -2516,8 +2512,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(reopened.getFrames().map(\.id), [frame.id])
         let hasCachedText = await reopened.textCache.hasCachedText(for: frame.id)
         let searchMatches = try await reopened.textCache.searchFrameIDs(
-            matching: "preserved legacy",
-            limit: 10
+            matching: "preserved legacy"
         )
         XCTAssertTrue(hasCachedText)
         XCTAssertEqual(searchMatches, [frame.id])

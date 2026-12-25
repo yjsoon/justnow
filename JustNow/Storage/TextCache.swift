@@ -88,10 +88,17 @@ actor TextCache {
     /// Monotonic uptime of the last reconnect attempt (wall-clock Date could
     /// roll back and suppress retries for hours).
     private var lastReconnectAttempt: TimeInterval?
+    /// FTS rowid → frame ID, so a search reads only the FTS index. Reading
+    /// each hit's `frame_id` column instead loads the page holding its OCR
+    /// text, which dominated search time. Entries are recorded after their
+    /// write commits; a hit missing from the map is read from SQLite instead.
+    private var frameIDsByFTSRowID: [Int64: UUID] = [:]
+    private var ftsRowIDsByFrameID: [UUID: Int64] = [:]
 
     #if DEBUG
     private var queryProgressHookForTesting: (@Sendable () -> Void)?
     private var substringSearchCount = 0
+    private var ftsRowIDMissCount = 0
 
     func setQueryProgressHookForTesting(_ hook: (@Sendable () -> Void)?) {
         queryProgressHookForTesting = hook
@@ -99,6 +106,10 @@ actor TextCache {
 
     func substringSearchCountForTesting() -> Int {
         substringSearchCount
+    }
+
+    func ftsRowIDMissCountForTesting() -> Int {
+        ftsRowIDMissCount
     }
     #endif
 
@@ -124,6 +135,7 @@ actor TextCache {
 
             Task { [weak self] in
                 await self?.migrateLegacyCacheIfNeeded()
+                await self?.loadFTSFrameIDs()
             }
         } catch {
             // Init failure must not crash or block capture startup: the actor
@@ -158,6 +170,7 @@ actor TextCache {
     /// Cache extracted text for a frame
     func setText(_ text: String, for frameID: UUID, timestamp: Date = Date()) {
         do {
+            var ftsRowID: Int64 = 0
             try withTransaction {
                 // `frame_id` is unindexed in the FTS table, so deleting an
                 // absent entry scans the entire index. The primary table is
@@ -212,8 +225,10 @@ actor TextCache {
                           sqlite3_step(insertFTS) == SQLITE_DONE else {
                         throw sqliteError(message: "Failed to insert FTS row")
                     }
+                    ftsRowID = sqlite3_last_insert_rowid(db)
                 }
             }
+            recordFTSRow(ftsRowID, for: frameID)
         } catch {
             Self.logger.error("Failed to cache OCR text: \(error.localizedDescription)")
         }
@@ -334,17 +349,16 @@ actor TextCache {
                 .contains { !$0.isEmpty && !$0.allSatisfy(\.isASCII) }
     }
 
-    /// Search indexed OCR text and return matching frame IDs ordered by recency.
+    /// Search indexed OCR text and return every matching frame ID, unordered:
+    /// callers project matches onto their own timeline order and scope.
+    /// `since` keeps only frames whose cached recency is at or after it.
     /// Throws when the store is unavailable or a query fails; a genuine empty
     /// match is a successful empty result, never an error.
-    func searchFrameIDs(matching query: String, limit: Int, since: Date? = nil) async throws -> [UUID] {
-        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    func searchFrameIDs(matching query: String, since: Date? = nil) async throws -> Set<UUID> {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
         }
         try Task.checkCancellation()
-
-        let safeLimit = Int32(clamping: limit)
-        let sinceEpoch = since?.timeIntervalSince1970
 
         let matchQuery = ftsQuery(from: query)
         let originalTokens = query
@@ -372,8 +386,7 @@ actor TextCache {
                         includesSubstringFallback: Self.requiresTextScan(query),
                         literalTokens: literalTokens,
                         asciiMatchQuery: asciiMatchQuery,
-                        limit: safeLimit,
-                        sinceEpoch: sinceEpoch
+                        sinceEpoch: since?.timeIntervalSince1970
                     )
                 }
             }, onCancel: {
@@ -415,6 +428,8 @@ actor TextCache {
             try execute("INSERT INTO frame_text_fts(frame_text_fts) VALUES('rebuild');")
             try execute("DELETE FROM frame_text;")
         }
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
         let remainingRows = try ["frame_search_layout", "frame_text_fts", "frame_text"].reduce(0) {
             partialResult, table in
             try partialResult + withPreparedStatement("SELECT COUNT(*) FROM \(table);") { statement in
@@ -501,6 +516,7 @@ actor TextCache {
         Self.logger.info("Text cache reconnected with \(Self.countRows(in: connection)) entries")
         Task { [weak self] in
             await self?.migrateLegacyCacheIfNeeded()
+            await self?.loadFTSFrameIDs()
         }
     }
 
@@ -713,6 +729,9 @@ actor TextCache {
                 }
             }
         }
+        // Rebuilt by the caller's next loadFTSFrameIDs() or by search misses.
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
 
         Self.logger.info("Migrated \(legacy.count) legacy OCR cache entries into SQLite")
     }
@@ -750,6 +769,54 @@ actor TextCache {
                         throw sqliteError(message: "Failed deleting search layout rows")
                     }
                 }
+            }
+            forgetFTSRows(for: chunk)
+        }
+    }
+
+    // MARK: - FTS rowid map
+
+    private func loadFTSFrameIDs() {
+        do {
+            try withPreparedStatement("SELECT rowid, frame_id FROM frame_text_fts;") { statement in
+                while true {
+                    switch sqlite3_step(statement) {
+                    case SQLITE_ROW:
+                        if let cText = sqlite3_column_text(statement, 1),
+                           let frameID = UUID(uuidString: String(cString: cText)) {
+                            recordFTSRow(sqlite3_column_int64(statement, 0), for: frameID)
+                        }
+                    case SQLITE_DONE:
+                        return
+                    default:
+                        throw sqliteError(message: "Failed to load FTS frame IDs")
+                    }
+                }
+            }
+        } catch {
+            Self.logger.error("Failed to load FTS frame IDs: \(error.localizedDescription)")
+        }
+    }
+
+    private func recordFTSRow(_ rowID: Int64, for frameID: UUID) {
+        if let previousRowID = ftsRowIDsByFrameID.updateValue(rowID, forKey: frameID),
+           previousRowID != rowID,
+           frameIDsByFTSRowID[previousRowID] == frameID {
+            frameIDsByFTSRowID[previousRowID] = nil
+        }
+        // SQLite may reuse the rowid of a deleted row for a new one.
+        if let displacedFrameID = frameIDsByFTSRowID.updateValue(frameID, forKey: rowID),
+           displacedFrameID != frameID,
+           ftsRowIDsByFrameID[displacedFrameID] == rowID {
+            ftsRowIDsByFrameID[displacedFrameID] = nil
+        }
+    }
+
+    private func forgetFTSRows(for frameIDs: [UUID]) {
+        for frameID in frameIDs {
+            if let rowID = ftsRowIDsByFrameID.removeValue(forKey: frameID),
+               frameIDsByFTSRowID[rowID] == frameID {
+                frameIDsByFTSRowID[rowID] = nil
             }
         }
     }
@@ -855,10 +922,6 @@ actor TextCache {
         sqlite3_bind_double(statement, index, value) == SQLITE_OK
     }
 
-    private func bindInt32(_ value: Int32, to statement: OpaquePointer, index: Int32) -> Bool {
-        sqlite3_bind_int(statement, index, value) == SQLITE_OK
-    }
-
     private func withQueryCancellation<T>(
         _ cancellation: TextCacheQueryCancellationState,
         _ body: () throws -> T
@@ -881,20 +944,45 @@ actor TextCache {
         includesSubstringFallback: Bool,
         literalTokens: [String],
         asciiMatchQuery: String?,
-        limit: Int32,
         sinceEpoch: TimeInterval?
-    ) throws -> [UUID] {
-        let timestampPredicate = sinceEpoch == nil ? "" : " AND frame_text.timestamp >= ?"
-        var sources: [String] = []
-        if matchQuery != nil {
-            sources.append(
-                """
-                SELECT frame_text.frame_id, frame_text.timestamp
-                FROM frame_text_fts
-                JOIN frame_text ON frame_text.frame_id = frame_text_fts.frame_id
-                WHERE frame_text_fts MATCH ?\(timestampPredicate)
-                """
-            )
+    ) throws -> Set<UUID> {
+        var matches = Set<UUID>()
+        if let matchQuery {
+            try withPreparedStatement(
+                "SELECT rowid FROM frame_text_fts WHERE frame_text_fts MATCH ?;"
+            ) { statement in
+                guard bindText(matchQuery, to: statement, index: 1) else {
+                    throw sqliteError(message: "Text search query failed to bind")
+                }
+                try withPreparedStatement("SELECT frame_id FROM frame_text_fts WHERE rowid = ?;") { lookup in
+                    while true {
+                        let stepResult = sqlite3_step(statement)
+                        guard stepResult == SQLITE_ROW else {
+                            guard stepResult == SQLITE_DONE else {
+                                throw sqliteError(message: "Text search query failed")
+                            }
+                            return
+                        }
+                        let rowID = sqlite3_column_int64(statement, 0)
+                        if let frameID = frameIDsByFTSRowID[rowID] {
+                            matches.insert(frameID)
+                            continue
+                        }
+                        #if DEBUG
+                        ftsRowIDMissCount += 1
+                        #endif
+                        reset(lookup)
+                        guard sqlite3_bind_int64(lookup, 1, rowID) == SQLITE_OK,
+                              sqlite3_step(lookup) == SQLITE_ROW,
+                              let cText = sqlite3_column_text(lookup, 0),
+                              let frameID = UUID(uuidString: String(cString: cText)) else {
+                            continue
+                        }
+                        recordFTSRow(rowID, for: frameID)
+                        matches.insert(frameID)
+                    }
+                }
+            }
         }
         if includesSubstringFallback {
             #if DEBUG
@@ -916,30 +1004,9 @@ actor TextCache {
             let asciiPredicate = asciiMatchQuery == nil
                 ? ""
                 : " AND frame_id IN (SELECT frame_id FROM frame_text_fts WHERE frame_text_fts MATCH ?)"
-            sources.append(
-                """
-                SELECT frame_text.frame_id, frame_text.timestamp
-                FROM frame_text
-                WHERE \(literalPredicates)\(asciiPredicate)\(timestampPredicate)
-                """
-            )
-        }
-        let sql = "SELECT frame_id FROM (\(sources.joined(separator: " UNION "))) ORDER BY timestamp DESC LIMIT ?;"
-        return try withPreparedStatement(sql) { statement in
-            var bindIndex: Int32 = 1
-            if let matchQuery {
-                guard bindText(matchQuery, to: statement, index: bindIndex) else {
-                    throw sqliteError(message: "Text search query failed to bind")
-                }
-                bindIndex += 1
-                if let sinceEpoch {
-                    guard bindDouble(sinceEpoch, to: statement, index: bindIndex) else {
-                        throw sqliteError(message: "Text search query failed to bind")
-                    }
-                    bindIndex += 1
-                }
-            }
-            if includesSubstringFallback {
+            let sql = "SELECT frame_id FROM frame_text WHERE \(literalPredicates)\(asciiPredicate);"
+            try withPreparedStatement(sql) { statement in
+                var bindIndex: Int32 = 1
                 if literalTokens.isEmpty {
                     guard bindText(query, to: statement, index: bindIndex) else {
                         throw sqliteError(message: "Text search query failed to bind")
@@ -959,20 +1026,19 @@ actor TextCache {
                     guard bindText(asciiMatchQuery, to: statement, index: bindIndex) else {
                         throw sqliteError(message: "Text search query failed to bind")
                     }
-                    bindIndex += 1
                 }
-                if let sinceEpoch {
-                    guard bindDouble(sinceEpoch, to: statement, index: bindIndex) else {
-                        throw sqliteError(message: "Text search query failed to bind")
-                    }
-                    bindIndex += 1
-                }
+                matches.formUnion(try readFrameIDs(from: statement, errorMessage: "Text search query failed"))
             }
-            guard bindInt32(limit, to: statement, index: bindIndex) else {
-                throw sqliteError(message: "Text search query failed to bind")
-            }
-            return try readFrameIDs(from: statement, errorMessage: "Text search query failed")
         }
+        if let sinceEpoch, !matches.isEmpty {
+            try withPreparedStatement("SELECT frame_id FROM frame_text WHERE timestamp >= ?;") { statement in
+                guard bindDouble(sinceEpoch, to: statement, index: 1) else {
+                    throw sqliteError(message: "Text search query failed to bind")
+                }
+                matches.formIntersection(try readFrameIDs(from: statement, errorMessage: "Text search query failed"))
+            }
+        }
+        return matches
     }
 
     private func readFrameIDs(from statement: OpaquePointer, errorMessage: String) throws -> [UUID] {

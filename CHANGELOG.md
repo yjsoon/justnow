@@ -4,6 +4,9 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Show search results faster with a long history. Typing a word into search now takes about a tenth of the time it did, and a search for a whole word finishes in a few thousandths of a second even with 100,000 saved frames. Results are the same as before.
+
 ## [1.5.10] - 2026-12-03
 
 ### Fixed
