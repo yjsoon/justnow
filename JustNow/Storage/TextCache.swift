@@ -238,24 +238,33 @@ actor TextCache {
     /// re-running OCR or rewriting its FTS content.
     func updateTimestamp(for frameID: UUID, timestamp: Date) {
         guard hasCachedRecord(for: frameID) else { return }
+        updateTimestamps([frameID: timestamp])
+    }
+
+    /// Advances search recency for many assets in one transaction, as launch
+    /// does for every durable frame. Rows that are missing or already at least
+    /// as recent are left untouched, so a launch that observed nothing new
+    /// writes no pages.
+    func updateTimestamps(_ timestamps: [UUID: Date]) {
+        guard !timestamps.isEmpty else { return }
         do {
             try withTransaction {
                 try withPreparedStatement(
-                    "UPDATE frame_text SET timestamp = MAX(timestamp, ?) WHERE frame_id = ?;"
-                ) { statement in
-                    guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
-                          bindFrameID(frameID, to: statement, index: 2),
-                          sqlite3_step(statement) == SQLITE_DONE else {
-                        throw sqliteError(message: "Failed to update OCR text timestamp")
-                    }
-                }
-                try withPreparedStatement(
-                    "UPDATE frame_search_layout SET updated_at = MAX(updated_at, ?) WHERE frame_id = ?;"
-                ) { statement in
-                    guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
-                          bindFrameID(frameID, to: statement, index: 2),
-                          sqlite3_step(statement) == SQLITE_DONE else {
-                        throw sqliteError(message: "Failed to update search-layout timestamp")
+                    "UPDATE frame_text SET timestamp = ?1 WHERE frame_id = ?2 AND timestamp < ?1;"
+                ) { textUpdate in
+                    try withPreparedStatement(
+                        "UPDATE frame_search_layout SET updated_at = ?1 WHERE frame_id = ?2 AND updated_at < ?1;"
+                    ) { layoutUpdate in
+                        for (frameID, timestamp) in timestamps {
+                            for statement in [textUpdate, layoutUpdate] {
+                                reset(statement)
+                                guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
+                                      bindFrameID(frameID, to: statement, index: 2),
+                                      sqlite3_step(statement) == SQLITE_DONE else {
+                                    throw sqliteError(message: "Failed to update OCR cache timestamp")
+                                }
+                            }
+                        }
                     }
                 }
             }

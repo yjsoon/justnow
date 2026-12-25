@@ -2363,6 +2363,29 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(reopened.getFrames().map(\.id), liveFrameIDs)
     }
 
+    func testReopenWithForeignFramesDirectoryLoadsNoPhantomFrames() async throws {
+        do {
+            let buffer = try await makeBuffer()
+            await buffer.addFrameSync(try makeStructuredImage(seed: 1), timestamp: Date(), display: nil)
+            XCTAssertEqual(buffer.frameCount, 1)
+            try await buffer.endCaptureSession(reason: .termination)
+            await buffer.flushCaches()
+        }
+        // A frames directory owned by another store is moved to recovery
+        // whole, leaving this store's rows without payloads.
+        try Data("another-store\n".utf8).write(to: FrameStore.ownedStoreMarkerURL(in: directory))
+
+        let reopened = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .allDisk
+        )
+
+        XCTAssertEqual(reopened.frameCount, 0)
+        XCTAssertTrue(reopened.getTimelineEntries().isEmpty)
+    }
+
     func testClearEmptiesBufferAndDiskAndStaysUsable() async throws {
         let buffer = try await makeBuffer()
         let base = Date()
