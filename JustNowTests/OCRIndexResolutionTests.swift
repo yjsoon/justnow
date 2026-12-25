@@ -57,7 +57,7 @@ final class OCRIndexResolutionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(found.count, 12, "OCR missed \(missing)")
 
         await textCache.setText(indexed.text, for: frame.id, timestamp: frame.timestamp)
-        let matches = try await textCache.searchFrameIDs(matching: "synthetic", limit: 10)
+        let matches = try await textCache.searchFrameIDs(matching: "synthetic")
         XCTAssertEqual(matches, [frame.id])
     }
 

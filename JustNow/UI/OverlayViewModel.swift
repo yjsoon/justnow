@@ -1027,14 +1027,13 @@ class OverlayViewModel {
 
         searchTask = Task {
             let startedAt = ProcessInfo.processInfo.systemUptime
-            let matchedIDs: [UUID]
+            let matchedIDs: Set<UUID>
             do {
                 // The leased snapshot, not an arbitrary database cap, defines
-                // the result set. Filtering happens below because one physical
-                // frame can represent several logical timeline spans.
-                // Cache timestamps may predate a recent span after reconnect
-                // skips startup reconciliation; only span bounds define scope.
-                matchedIDs = try await cache.searchFrameIDs(matching: request.query, limit: .max)
+                // the result set and its order. Filtering happens below
+                // because one physical frame can represent several logical
+                // timeline spans, and only span bounds define scope.
+                matchedIDs = try await cache.searchFrameIDs(matching: request.query)
             } catch is CancellationError {
                 return
             } catch {
@@ -1061,8 +1060,7 @@ class OverlayViewModel {
             // Includes actor queueing and SQL, not just SQLite execution time.
             let cacheFinishedAt = ProcessInfo.processInfo.systemUptime
             let cacheMilliseconds = Int((cacheFinishedAt - startedAt) * 1_000)
-            let matchedIDSet = Set(matchedIDs)
-            let leasedMatches = leasedEntries.filter { matchedIDSet.contains($0.frame.id) }
+            let leasedMatches = leasedEntries.filter { matchedIDs.contains($0.frame.id) }
             var timeDropped = 0
             var displayDropped = 0
             let results = leasedMatches.filter { entry in
@@ -1089,7 +1087,7 @@ class OverlayViewModel {
             let finalResults = results
             let indexHitCount = matchedIDs.count
             let leasedMatchCount = leasedMatches.count
-            let unleasedHits = matchedIDSet.count - Set(leasedMatches.map(\.frame.id)).count
+            let unleasedHits = matchedIDs.count - Set(leasedMatches.map(\.frame.id)).count
             let filterMilliseconds = Int((ProcessInfo.processInfo.systemUptime - cacheFinishedAt) * 1_000)
             let timeDropCount = timeDropped
             let displayDropCount = displayDropped
