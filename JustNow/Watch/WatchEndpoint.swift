@@ -107,23 +107,45 @@ nonisolated final class WatchEndpoint: @unchecked Sendable {
 
     private let listener: NWListener
     private let token: String
-    private let handler: Handler
     private let queue = DispatchQueue(label: "sg.tk.JustNow.watch-endpoint")
+    /// Both are touched only on `queue`.
+    private var handler: Handler?
+    private var listening = false
 
-    init(address: String, port: UInt16, token: String, handler: @escaping Handler) throws {
+    /// True while the listener is bound and accepting connections. Creating the
+    /// listener does not bind it: a port that is already taken fails later.
+    var isListening: Bool {
+        queue.sync { listening }
+    }
+
+    init(address: String, port: UInt16, token: String) throws {
         guard let port = NWEndpoint.Port(rawValue: port) else { throw NWError.posix(.EINVAL) }
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: port)
         parameters.allowLocalEndpointReuse = true
         listener = try NWListener(using: parameters)
         self.token = token
-        self.handler = handler
     }
 
-    func start() {
+    /// `onFailure` receives a description when the listener cannot bind or stops.
+    func start(handler: @escaping Handler, onFailure: @escaping @Sendable (String) -> Void) {
+        listener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.listening = true
+            case .waiting(let error), .failed(let error):
+                self?.listening = false
+                onFailure(DiagnosticsLogFormat.describe(error))
+            case .cancelled:
+                self?.listening = false
+            default:
+                break
+            }
+        }
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
+        queue.sync { self.handler = handler }
         listener.start(queue: queue)
     }
 
@@ -163,6 +185,10 @@ nonisolated final class WatchEndpoint: @unchecked Sendable {
         case .reject(let statusCode):
             send(statusCode: statusCode, body: ["error": "rejected"], on: connection)
         case .press(let command):
+            guard let handler else {
+                send(statusCode: 503, body: ["error": "not ready"], on: connection)
+                return
+            }
             Task {
                 let result = await handler(command)
                 send(statusCode: result.statusCode, body: ["result": result.code, "message": result.summary], on: connection)

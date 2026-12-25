@@ -49,6 +49,16 @@ nonisolated struct WatchSettings: Equatable, Sendable {
     /// alerts only: no prompt gets action buttons and every press is refused.
     var remotePressProcessNames: Set<String> = []
 
+    /// How a tap gets back to this Mac right now. Choosing the endpoint keeps
+    /// presses off a public service, so when it is configured but not listening
+    /// there is no route, rather than a quiet fall back to the reply topic.
+    func responseRoute(endpointIsListening: Bool) -> WatchResponseRoute? {
+        if let endpoint {
+            return endpointIsListening ? .endpoint(publicURL: endpoint.publicURL, token: endpoint.token) : nil
+        }
+        return ntfyReplyTopic.map { .ntfyReply(server: ntfyServer, topic: $0) }
+    }
+
     static func load(from defaults: UserDefaults = .standard) -> WatchSettings {
         var settings = WatchSettings()
         settings.isEnabled = defaults.bool(forKey: Key.isEnabled)

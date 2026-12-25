@@ -15,6 +15,8 @@ actor WatchEngine {
     private let settings: WatchSettings
     private let channels: [any WatchAlertChannel]
     private let auditLog: WatchAuditLog
+    /// Whether the local endpoint is accepting connections at this moment.
+    private let endpointIsListening: @Sendable () -> Bool
     /// Writes one line to the diagnostics log. Lines never contain prompt text.
     private let log: @Sendable (String) -> Void
     private var tracker = ApprovalPromptTracker()
@@ -24,11 +26,13 @@ actor WatchEngine {
         settings: WatchSettings,
         channels: [any WatchAlertChannel],
         auditLog: WatchAuditLog,
+        endpointIsListening: @escaping @Sendable () -> Bool,
         log: @escaping @Sendable (String) -> Void
     ) {
         self.settings = settings
         self.channels = channels
         self.auditLog = auditLog
+        self.endpointIsListening = endpointIsListening
         self.log = log
     }
 
@@ -105,12 +109,13 @@ actor WatchEngine {
         log(
             "Prompt detected process=\(prompt.window.processName) read=\(prompt.content != nil) buttons=\(prompt.content?.buttons.count ?? 0)"
         )
-        let actions = actions(for: prompt)
+        let (actions, unavailableReason) = alertActions(for: prompt)
         var lines = [prompt.detail, "From \(prompt.window.processName)."]
         if let reason = prompt.needsInPersonReason {
             lines.append("Needs you in person. \(reason)")
-        } else if actions.isEmpty {
-            lines.append("Remote presses are off for \(prompt.window.processName).")
+        }
+        if let unavailableReason {
+            lines.append(unavailableReason)
         }
         let image = settings.includesScreenshot ? await WatchPromptScreenshot.capturePNG(of: prompt) : nil
         await send(WatchAlert(
@@ -121,30 +126,24 @@ actor WatchEngine {
         ))
     }
 
-    /// One alert button per button a remote caller may press, routed to the
-    /// endpoint when it is on and to the reply topic otherwise.
-    private func actions(for prompt: ApprovalPrompt) -> [WatchAlertAction] {
-        guard settings.remotePressProcessNames.contains(prompt.window.processName) else { return [] }
-        return prompt.remotelyPressableButtons.compactMap { index, button in
-            let command = WatchPressCommand(promptID: prompt.id, buttonIndex: index)
-            if let endpoint = settings.endpoint {
-                return WatchAlertAction(
-                    label: button.title,
-                    url: endpoint.publicURL.appendingPathComponent(command.endpointPath),
-                    headers: ["Authorization": "Bearer \(endpoint.token)"],
-                    body: nil
-                )
-            }
-            if let replyTopic = settings.ntfyReplyTopic {
-                return WatchAlertAction(
-                    label: button.title,
-                    url: settings.ntfyServer.appendingPathComponent(replyTopic),
-                    headers: [:],
-                    body: command.replyBody
-                )
-            }
-            return nil
+    /// One alert button per button a remote caller may press, or the reason
+    /// the alert has none. A button is offered only while something is
+    /// listening for its tap.
+    private func alertActions(for prompt: ApprovalPrompt) -> (actions: [WatchAlertAction], unavailableReason: String?) {
+        let processName = prompt.window.processName
+        guard settings.remotePressProcessNames.contains(processName) else {
+            return ([], "Remote presses are off for \(processName).")
         }
+        guard let route = settings.responseRoute(endpointIsListening: endpointIsListening()) else {
+            let reason = settings.endpoint == nil
+                ? "No way to answer remotely is set up."
+                : "The endpoint for remote answers is not running."
+            return ([], reason)
+        }
+        let actions = prompt.remotelyPressableButtons.compactMap { index, button in
+            route.action(label: button.title, command: WatchPressCommand(promptID: prompt.id, buttonIndex: index))
+        }
+        return (actions, nil)
     }
 
     private func send(_ alert: WatchAlert) async {

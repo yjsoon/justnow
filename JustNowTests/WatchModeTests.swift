@@ -217,6 +217,35 @@ final class WatchModeTests: XCTestCase {
         XCTAssertEqual(settings.processNames, ["SecurityAgent", "MyAgent"])
     }
 
+    func testEndpointButtonURLIsTheSameWithOrWithoutATrailingSlash() throws {
+        let command = WatchPressCommand(promptID: "ab12", buttonIndex: 1)
+        for base in ["http://mac.example.ts.net:47813", "http://mac.example.ts.net:47813/"] {
+            let route = WatchResponseRoute.endpoint(publicURL: try XCTUnwrap(URL(string: base)), token: "secret")
+            let action = try XCTUnwrap(route.action(label: "Allow", command: command))
+
+            XCTAssertEqual(action.url.absoluteString, "http://mac.example.ts.net:47813/v1/prompts/ab12/buttons/1")
+            XCTAssertEqual(WatchPressCommand(endpointPath: action.url.path), command)
+            XCTAssertEqual(action.headers, ["Authorization": "Bearer secret"])
+        }
+    }
+
+    func testButtonsAreOfferedOnlyWhileSomethingListensForThem() {
+        var settings = WatchSettings()
+        XCTAssertNil(settings.responseRoute(endpointIsListening: false))
+
+        settings.ntfyReplyTopic = "reply"
+        XCTAssertEqual(
+            settings.responseRoute(endpointIsListening: false),
+            .ntfyReply(server: WatchSettings.defaultNtfyServer, topic: "reply")
+        )
+
+        let publicURL = URL(string: "http://127.0.0.1:47813")!
+        settings.endpoint = WatchSettings.Endpoint(binding: .tailscale, port: 47813, token: "secret", publicURL: publicURL)
+        XCTAssertEqual(settings.responseRoute(endpointIsListening: true), .endpoint(publicURL: publicURL, token: "secret"))
+        // A dead endpoint must not quietly move presses onto the public reply topic.
+        XCTAssertNil(settings.responseRoute(endpointIsListening: false))
+    }
+
     // MARK: - ntfy
 
     func testNtfyAlertCarriesTheImageAndAnswerButtons() throws {

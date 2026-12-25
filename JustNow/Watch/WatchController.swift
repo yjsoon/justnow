@@ -30,24 +30,31 @@ final class WatchController {
     }
 
     private func start(settings: WatchSettings, diagnostics: any DiagnosticsLogSink) {
+        let log: @Sendable (String) -> Void = { message in
+            Task { @MainActor in diagnostics.log("Watch", message) }
+        }
         var channels: [any WatchAlertChannel] = []
         if let topic = settings.ntfyTopic {
             channels.append(NtfyAlertChannel(server: settings.ntfyServer, topic: topic))
         }
+        let endpoint = settings.endpoint.flatMap { makeEndpoint($0, diagnostics: diagnostics) }
         let engine = WatchEngine(
             settings: settings,
             channels: channels,
             auditLog: .live,
-            log: { message in
-                Task { @MainActor in diagnostics.log("Watch", message) }
-            }
+            endpointIsListening: { endpoint?.isListening ?? false },
+            log: log
         )
-        tasks.append(Task.detached(priority: .utility) { await engine.run() })
 
         var responsePath = "none"
-        if let endpointSettings = settings.endpoint {
-            responsePath = startEndpoint(endpointSettings, engine: engine, diagnostics: diagnostics)
-        } else if let replyTopic = settings.ntfyReplyTopic {
+        if let endpoint, let endpointSettings = settings.endpoint {
+            endpoint.start(
+                handler: { command in await engine.press(command, source: "endpoint") },
+                onFailure: { log("Endpoint is not listening: \($0)") }
+            )
+            self.endpoint = endpoint
+            responsePath = "endpoint(\(endpointSettings.binding.rawValue):\(endpointSettings.port))"
+        } else if settings.endpoint == nil, let replyTopic = settings.ntfyReplyTopic {
             let listener = NtfyReplyListener(server: settings.ntfyServer, topic: replyTopic)
             tasks.append(Task.detached(priority: .utility) {
                 await listener.run { command in
@@ -56,32 +63,27 @@ final class WatchController {
             })
             responsePath = "ntfy-reply"
         }
+        tasks.append(Task.detached(priority: .utility) { await engine.run() })
         diagnostics.log(
             "Watch",
             "Started processes=\(settings.processNames.count) alerts=\(channels.isEmpty ? "none" : "ntfy") responses=\(responsePath) remotePressProcesses=\(settings.remotePressProcessNames.count)"
         )
     }
 
-    private func startEndpoint(
+    private func makeEndpoint(
         _ settings: WatchSettings.Endpoint,
-        engine: WatchEngine,
         diagnostics: any DiagnosticsLogSink
-    ) -> String {
+    ) -> WatchEndpoint? {
         // Fail closed: with the chosen interface down there is no endpoint, not a wider one.
         guard let address = settings.binding.address() else {
             diagnostics.log("Watch", "Endpoint not started: no \(settings.binding.rawValue) address")
-            return "none"
+            return nil
         }
         do {
-            let endpoint = try WatchEndpoint(address: address, port: settings.port, token: settings.token) { command in
-                await engine.press(command, source: "endpoint")
-            }
-            endpoint.start()
-            self.endpoint = endpoint
-            return "endpoint(\(settings.binding.rawValue):\(settings.port))"
+            return try WatchEndpoint(address: address, port: settings.port, token: settings.token)
         } catch {
             diagnostics.log("Watch", "Endpoint not started: \(DiagnosticsLogFormat.describe(error))")
-            return "none"
+            return nil
         }
     }
 }

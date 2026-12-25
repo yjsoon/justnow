@@ -38,6 +38,34 @@ nonisolated struct WatchPressCommand: Equatable, Sendable {
     }
 }
 
+/// How a tap on an alert button gets back to this Mac.
+nonisolated enum WatchResponseRoute: Equatable, Sendable {
+    case endpoint(publicURL: URL, token: String)
+    case ntfyReply(server: URL, topic: String)
+
+    func action(label: String, command: WatchPressCommand) -> WatchAlertAction? {
+        switch self {
+        case .endpoint(let publicURL, let token):
+            // Join the paths by hand, so a base URL gives the same result with
+            // or without a trailing slash.
+            guard var components = URLComponents(url: publicURL, resolvingAgainstBaseURL: false) else {
+                return nil
+            }
+            let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+            components.path = basePath + command.endpointPath
+            guard let url = components.url else { return nil }
+            return WatchAlertAction(label: label, url: url, headers: ["Authorization": "Bearer \(token)"], body: nil)
+        case .ntfyReply(let server, let topic):
+            return WatchAlertAction(
+                label: label,
+                url: server.appendingPathComponent(topic),
+                headers: [:],
+                body: command.replyBody
+            )
+        }
+    }
+}
+
 /// What happened to a remote press, in the words sent back to the caller.
 nonisolated enum WatchPressResult: Equatable, Sendable {
     case pressed(button: String, method: ApprovalPressMethod)
