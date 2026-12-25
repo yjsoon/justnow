@@ -38,9 +38,25 @@
 
       <main class="release-list">
         <article class="release-card">
-          <h2>v1.5.10</h2>
+          <h2>v1.5.11</h2>
           <div class="release-meta">
             <span>Current public build</span>
+            <span>December 25, 2026</span>
+          </div>
+          <ul>
+            <li>Start capturing sooner after launch with a long history. JustNow now checks only the start of each saved frame when it opens, and does its startup tidying once instead of several times, so with 10,000 saved frames it is ready about four times sooner.</li>
+            <li>Use less processor time while capturing. JustNow compares screens without converting every pixel&#x27;s colour first, and when the screen hasn&#x27;t changed it reuses the previous image instead of saving a new copy.</li>
+            <li>Find accented and non-Latin words much faster with a long history. Searches such as &quot;café&quot;, Cyrillic or Chinese and Japanese text now finish in under a second with 100,000 saved frames, where they took 10 to 17 seconds. Results are the same as before.</li>
+            <li>Show search results faster with a long history. Typing a word into search now takes about a tenth of the time it did, and a search for a whole word finishes in a few thousandths of a second even with 100,000 saved frames. Results are the same as before.</li>
+            <li>Add a Faster search option under Storage in Settings &gt; Capture. It shows results for the first one or two letters of a search several times sooner with a long history, and uses about a quarter more disk space for search data. It is off by default. Search keeps working while JustNow prepares it in the background, and turning it off frees the space.</li>
+            <li>Scrub through rewind smoothly with large or high-resolution screens. Moving to another moment now takes about 2 thousandths of a second instead of up to a tenth of a second on a 5K display, and rewind uses less memory while you scrub.</li>
+            <li>Shorten the wording in Settings, rewind and alerts. Settings keeps only the notes that matter, such as privacy and what you lose on quit, rewind&#x27;s empty states drop their second line, and alerts say what they need in one or two sentences.</li>
+          </ul>
+        </article>
+        <article class="release-card">
+          <h2>v1.5.10</h2>
+          <div class="release-meta">
+            <span>Previous release</span>
             <span>December 3, 2026</span>
           </div>
           <ul>
