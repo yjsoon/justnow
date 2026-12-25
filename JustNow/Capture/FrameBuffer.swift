@@ -300,7 +300,11 @@ class FrameBuffer {
                 resolvedFrameRepository = HybridFrameRepository(frameStore: frameStore, byteCap: byteCap)
             }
         }
-        let textCache = TextCache(directory: storageDirectory)
+        let textCache = TextCache(
+            directory: storageDirectory,
+            usesPrefixIndex: UserDefaults.standard.object(forKey: AppStorageKey.fasterSearchEnabled) as? Bool
+                ?? AppStorageDefault.fasterSearchEnabled
+        )
         self.frameRepository = resolvedFrameRepository
         self.textCache = textCache
         self.retentionManager = RetentionManager(policy: retentionPolicy)

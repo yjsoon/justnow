@@ -37,6 +37,8 @@ struct SettingsView: View {
     private var reducedDiskWritesEnabled: Bool = AppStorageDefault.reducedDiskWritesEnabled
     @AppStorage(AppStorageKey.recentDetailMemoryMiB)
     private var recentDetailMemoryMiB: Int = AppStorageDefault.recentDetailMemoryMiB
+    @AppStorage(AppStorageKey.fasterSearchEnabled)
+    private var fasterSearchEnabled: Bool = AppStorageDefault.fasterSearchEnabled
     @State private var showHideIconInfoAlert: Bool = false
 
     var context: SettingsContext = SettingsContext()
@@ -403,6 +405,17 @@ struct SettingsView: View {
                         Text(formatBytes(storageStatistics.sqliteWALAllocatedBytes))
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Faster search", isOn: $fasterSearchEnabled)
+                        .onChange(of: fasterSearchEnabled) { _, newValue in
+                            context.applyFasterSearch(newValue)
+                        }
+
+                    Text("Uses about 25% more disk.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 LabeledContent("RAM payloads") {

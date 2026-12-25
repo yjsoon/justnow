@@ -26,6 +26,7 @@ final class SettingsContext {
     private let onShortcutChanged: @MainActor () -> Void
     private let onShortcutRecordingChanged: @MainActor (Bool) -> Void
     @ObservationIgnored private var activeRecorders: Set<UUID> = []
+    @ObservationIgnored private var fasterSearchChange: Task<Void, Never>?
     private let onRelaunch: @MainActor () -> Void
 
     init(
@@ -106,6 +107,17 @@ final class SettingsContext {
         // Refresh persisted chords before resuming; SwiftUI onChange may arrive later.
         if !recording { onShortcutChanged() }
         onShortcutRecordingChanged(recording)
+    }
+
+    /// Applies the saved Faster search setting to the running search store,
+    /// in the order the toggle changed.
+    func applyFasterSearch(_ enabled: Bool) {
+        guard let textCache = frameBuffer?.textCache else { return }
+        let previous = fasterSearchChange
+        fasterSearchChange = Task {
+            await previous?.value
+            await textCache.setPrefixIndexEnabled(enabled)
+        }
     }
 
     func relaunch() {

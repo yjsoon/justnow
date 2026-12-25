@@ -26,6 +26,8 @@ enum AppStorageKey {
     /// Launch-scoped setting. This is the sole enable flag for hybrid RAM history.
     nonisolated static let reducedDiskWritesEnabled = "reducedDiskWritesEnabled"
     nonisolated static let recentDetailMemoryMiB = "recentDetailMemoryMiB"
+    /// Keeps an extra search index for faster first keystrokes.
+    nonisolated static let fasterSearchEnabled = "fasterSearchEnabled"
 }
 
 enum RewindDragAction: String, CaseIterable, Identifiable {
@@ -184,6 +186,7 @@ enum AppStorageDefault {
     nonisolated static let hasSeenSaveQualityInfo = false
     nonisolated static let reducedDiskWritesEnabled = true
     nonisolated static let recentDetailMemoryMiB = RecentDetailMemoryLimit.defaultValue.rawValue
+    nonisolated static let fasterSearchEnabled = false
 }
 
 nonisolated enum RecentDetailMemoryLimit: Int, CaseIterable, Identifiable, Sendable {
