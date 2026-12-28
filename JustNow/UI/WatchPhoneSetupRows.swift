@@ -14,8 +14,16 @@ struct WatchPhoneSetupRows: View {
         case notSent, sending, sent, failed
     }
 
-    @AppStorage(WatchSettings.Key.ntfyTopic) private var topic = ""
+    private let store = WatchSettingsStore.shared
     @State private var testAlert: TestAlert = .notSent
+
+    private var topic: String {
+        store.protected.ntfyTopic ?? ""
+    }
+
+    private var settings: WatchSettings {
+        .load(protected: store.protected)
+    }
 
     var body: some View {
         Group {
@@ -60,17 +68,16 @@ struct WatchPhoneSetupRows: View {
             }
         }
         .onAppear {
-            WatchSettings.ensureNtfyTopics()
+            store.protected.ensureNtfyTopics()
         }
     }
 
     private var serverName: String {
-        let server = WatchSettings.load().ntfyServer
-        return server.host() ?? server.absoluteString
+        settings.ntfyServer.host() ?? settings.ntfyServer.absoluteString
     }
 
     private func sendTestAlert() {
-        let settings = WatchSettings.load()
+        let settings = settings
         guard let topic = settings.ntfyTopic else { return }
         testAlert = .sending
         Task {

@@ -237,6 +237,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             setupSleepWakeObservers()
         }
         if mode.watchesPrompts {
+            let store = WatchSettingsStore.shared
+            DiagnosticsLog.shared.log("Watch", "Settings are kept in \(store.isProtected ? "the Keychain" : "preferences")")
+            store.onChange = { [weak self] in self?.restartWatchIfSettingsChanged() }
             startWatch(rewindIsRunning: mode.keepsHistory)
         }
     }
@@ -244,7 +247,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     /// Watch's settings as this launch runs them: the mode decides whether
     /// Watch is on, and a change to it waits for a relaunch.
     private func currentWatchSettings() -> WatchSettings {
-        var settings = WatchSettings.load()
+        var settings = WatchSettings.load(protected: WatchSettingsStore.shared.protected)
         settings.isEnabled = true
         return settings
     }
@@ -269,7 +272,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     }
 
     private func startWatch(rewindIsRunning: Bool) {
-        WatchSettings.ensureNtfyTopics()
+        WatchSettingsStore.shared.protected.ensureNtfyTopics()
         let settings = currentWatchSettings()
         appliedWatchSettings = settings
         statusItemController.setWatchStatus(.current)

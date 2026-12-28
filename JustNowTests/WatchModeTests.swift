@@ -199,7 +199,7 @@ final class WatchModeTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        var settings = WatchSettings.load(from: defaults)
+        var settings = loadWatchSettings(from: defaults)
         XCTAssertFalse(settings.isEnabled)
         XCTAssertNil(settings.endpoint)
         XCTAssertTrue(settings.remotePressProcessNames.isEmpty)
@@ -207,28 +207,28 @@ final class WatchModeTests: XCTestCase {
 
         // Turning the endpoint on without a token leaves it off.
         defaults.set(true, forKey: WatchSettings.Key.endpointEnabled)
-        XCTAssertNil(WatchSettings.load(from: defaults).endpoint)
+        XCTAssertNil(loadWatchSettings(from: defaults).endpoint)
 
         defaults.set("token", forKey: WatchSettings.Key.endpointToken)
         defaults.set(["SecurityAgent", "MyAgent"], forKey: WatchSettings.Key.processNames)
-        settings = WatchSettings.load(from: defaults)
+        settings = loadWatchSettings(from: defaults)
         XCTAssertEqual(settings.endpoint?.binding, .localhost)
         XCTAssertEqual(settings.endpoint?.port, WatchSettings.defaultEndpointPort)
         XCTAssertEqual(settings.processNames, ["SecurityAgent", "MyAgent"])
     }
 
     func testTurningTheEndpointOnInSettingsGivesItATokenThatIsKept() throws {
-        let defaults = try makeWatchDefaults()
-        defaults.set(true, forKey: WatchSettings.Key.endpointEnabled)
+        var protected = WatchProtectedSettings()
+        protected.endpointEnabled = true
 
-        WatchSettings.ensureEndpointToken(in: defaults)
-        let token = try XCTUnwrap(WatchSettings.load(from: defaults).endpoint?.token)
+        protected.ensureEndpointToken()
+        let token = try XCTUnwrap(WatchSettings.load(protected: protected).endpoint?.token)
         // 256 random bits: the token is all that stands between the port and a press.
         XCTAssertNotNil(token.wholeMatch(of: /[0-9a-f]{64}/))
 
         // Alerts already on the phone carry the token, so it must not change.
-        WatchSettings.ensureEndpointToken(in: defaults)
-        XCTAssertEqual(WatchSettings.load(from: defaults).endpoint?.token, token)
+        protected.ensureEndpointToken()
+        XCTAssertEqual(protected.endpointToken, token)
     }
 
     func testAddressWithoutASchemeIsNotUsedForAlertButtons() throws {
@@ -240,13 +240,13 @@ final class WatchModeTests: XCTestCase {
         // URL(string:) accepts this and reads "my-mac" as the scheme.
         defaults.set("my-mac:5000", forKey: WatchSettings.Key.endpointPublicURL)
         XCTAssertEqual(
-            WatchSettings.load(from: defaults).endpoint?.buttonURL,
+            loadWatchSettings(from: defaults).endpoint?.buttonURL,
             URL(string: "http://127.0.0.1:5000")
         )
 
         defaults.set("  https://my-mac.example.ts.net/watch \n", forKey: WatchSettings.Key.endpointPublicURL)
         XCTAssertEqual(
-            WatchSettings.load(from: defaults).endpoint?.buttonURL,
+            loadWatchSettings(from: defaults).endpoint?.buttonURL,
             URL(string: "https://my-mac.example.ts.net/watch")
         )
     }
@@ -289,12 +289,12 @@ final class WatchModeTests: XCTestCase {
 
     // MARK: - ntfy
 
-    func testChoosingWatchGeneratesSeparateAlertAndReplyTopics() throws {
-        let defaults = try makeWatchDefaults()
+    func testWatchGeneratesSeparateAlertAndReplyTopics() throws {
+        var protected = WatchProtectedSettings()
 
-        AppMode.watch.store(in: defaults)
+        protected.ensureNtfyTopics()
 
-        let settings = WatchSettings.load(from: defaults)
+        let settings = WatchSettings.load(protected: protected)
         let topic = try XCTUnwrap(settings.ntfyTopic)
         let replyTopic = try XCTUnwrap(settings.ntfyReplyTopic)
         XCTAssertNotEqual(topic, replyTopic)
@@ -309,25 +309,104 @@ final class WatchModeTests: XCTestCase {
     }
 
     func testTopicsThePhoneAlreadySubscribedToAreKept() throws {
-        let defaults = try makeWatchDefaults()
-        defaults.set("my-alerts", forKey: WatchSettings.Key.ntfyTopic)
+        var protected = WatchProtectedSettings()
+        protected.ntfyTopic = "my-alerts"
 
-        AppMode.both.store(in: defaults)
-        let replyTopic = try XCTUnwrap(WatchSettings.load(from: defaults).ntfyReplyTopic)
-        // Switching modes again must not strand the phone on a stale topic.
-        AppMode.watch.store(in: defaults)
+        protected.ensureNtfyTopics()
+        let replyTopic = try XCTUnwrap(protected.ntfyReplyTopic)
+        // Starting Watch again must not strand the phone on a stale topic.
+        protected.ensureNtfyTopics()
 
-        let settings = WatchSettings.load(from: defaults)
-        XCTAssertEqual(settings.ntfyTopic, "my-alerts")
-        XCTAssertEqual(settings.ntfyReplyTopic, replyTopic)
+        XCTAssertEqual(protected.ntfyTopic, "my-alerts")
+        XCTAssertEqual(protected.ntfyReplyTopic, replyTopic)
     }
 
-    func testChoosingRewindGeneratesNoTopics() throws {
+    func testAlertsGoToTheServerSetInSettingsOnceItIsAFullAddress() {
+        var protected = WatchProtectedSettings()
+        XCTAssertEqual(WatchSettings.load(protected: protected).ntfyServer, WatchSettings.defaultNtfyServer)
+
+        protected.ntfyServer = "ntfy.example.com"
+        XCTAssertEqual(WatchSettings.load(protected: protected).ntfyServer, WatchSettings.defaultNtfyServer)
+
+        protected.ntfyServer = "https://ntfy.example.com"
+        XCTAssertEqual(WatchSettings.load(protected: protected).ntfyServer, URL(string: "https://ntfy.example.com"))
+    }
+
+    // MARK: - Protected settings
+
+    func testPreferencesCannotTurnAnsweringOnWhenSettingsAreKeptInTheKeychain() throws {
+        // What another app could write to JustNow's preferences.
         let defaults = try makeWatchDefaults()
+        defaults.set(["UserNotificationCenter"], forKey: WatchSettings.Key.remotePressProcessNames)
+        defaults.set("planted-alerts", forKey: WatchSettings.Key.ntfyTopic)
+        defaults.set("planted-replies", forKey: WatchSettings.Key.ntfyReplyTopic)
+        defaults.set("https://ntfy.example.com", forKey: WatchSettings.Key.ntfyServer)
+        defaults.set(true, forKey: WatchSettings.Key.endpointEnabled)
+        defaults.set("planted-token", forKey: WatchSettings.Key.endpointToken)
+        let store = WatchSettingsStore(storage: FakeProtectedStorage())
 
-        AppMode.rewind.store(in: defaults)
+        let settings = WatchSettings.load(from: defaults, protected: store.protected)
 
-        XCTAssertNil(WatchSettings.load(from: defaults).ntfyTopic)
+        XCTAssertTrue(settings.remotePressProcessNames.isEmpty)
+        XCTAssertNil(settings.ntfyTopic)
+        XCTAssertNil(settings.ntfyReplyTopic)
+        XCTAssertEqual(settings.ntfyServer, WatchSettings.defaultNtfyServer)
+        XCTAssertNil(settings.endpoint)
+    }
+
+    func testAChangeIsSavedAndReportedOnce() {
+        let storage = FakeProtectedStorage()
+        let store = WatchSettingsStore(storage: storage)
+        var changes = 0
+        store.onChange = { changes += 1 }
+
+        store.protected.remotePressProcessNames.insert("UserNotificationCenter")
+        // Setting what is already set is not a change.
+        store.protected.remotePressProcessNames.insert("UserNotificationCenter")
+
+        XCTAssertEqual(storage.stored?.remotePressProcessNames, ["UserNotificationCenter"])
+        XCTAssertEqual(changes, 1)
+        // The next launch reads back what this one saved.
+        XCTAssertEqual(WatchSettingsStore(storage: storage).protected, store.protected)
+    }
+
+    func testSettingsThatCouldNotBeReadAreNotSavedOver() {
+        let storage = FakeProtectedStorage()
+        storage.loadFails = true
+        let store = WatchSettingsStore(storage: storage, diagnostics: SilentDiagnostics())
+
+        store.protected.ensureNtfyTopics()
+
+        XCTAssertTrue(store.isUnreadable)
+        XCTAssertNil(storage.stored)
+    }
+
+    func testBuildsWithoutTheKeychainKeepEverySettingInPreferences() throws {
+        let defaults = try makeWatchDefaults()
+        let storage = WatchPreferencesStorage(defaults: defaults)
+        XCTAssertFalse(storage.isProtected)
+        XCTAssertEqual(storage.load(), WatchProtectedSettings())
+
+        var protected = WatchProtectedSettings()
+        protected.ntfyServer = "https://ntfy.example.com"
+        protected.ensureNtfyTopics()
+        protected.remotePressProcessNames = ["SecurityAgent", "UserNotificationCenter"]
+        protected.endpointEnabled = true
+        protected.endpointBinding = .tailscale
+        protected.endpointPort = 5000
+        protected.ensureEndpointToken()
+        protected.endpointPublicURL = "https://my-mac.example.ts.net"
+        storage.save(protected)
+
+        XCTAssertEqual(storage.load(), protected)
+
+        // Turning answering back off must not leave the old values behind.
+        storage.save(WatchProtectedSettings())
+        XCTAssertEqual(storage.load(), WatchProtectedSettings())
+    }
+
+    private func loadWatchSettings(from defaults: UserDefaults) -> WatchSettings {
+        WatchSettings.load(from: defaults, protected: WatchPreferencesStorage(defaults: defaults).load())
     }
 
     private func makeWatchDefaults() throws -> UserDefaults {
@@ -404,4 +483,26 @@ final class WatchModeTests: XCTestCase {
         let base64 = String(value.dropFirst("=?UTF-8?B?".count).dropLast(2))
         return String(decoding: try XCTUnwrap(Data(base64Encoded: base64)), as: UTF8.self)
     }
+}
+
+/// Stands in for the Keychain: storage that preferences cannot reach.
+private final class FakeProtectedStorage: WatchProtectedStorage {
+    var stored: WatchProtectedSettings?
+    var loadFails = false
+    let isProtected = true
+
+    func load() throws -> WatchProtectedSettings {
+        if loadFails {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return stored ?? WatchProtectedSettings()
+    }
+
+    func save(_ settings: WatchProtectedSettings) {
+        stored = settings
+    }
+}
+
+private final class SilentDiagnostics: DiagnosticsLogSink {
+    func log(_ category: String, _ message: String) {}
 }

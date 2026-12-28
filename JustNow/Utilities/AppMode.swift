@@ -57,8 +57,5 @@ nonisolated enum AppMode: String, CaseIterable, Identifiable, Sendable {
     func store(in defaults: UserDefaults = .standard) {
         defaults.set(keepsHistory, forKey: AppStorageKey.rewindEnabled)
         defaults.set(watchesPrompts, forKey: WatchSettings.Key.isEnabled)
-        if watchesPrompts {
-            WatchSettings.ensureNtfyTopics(in: defaults)
-        }
     }
 }

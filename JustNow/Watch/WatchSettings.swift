@@ -5,10 +5,12 @@
 
 import Foundation
 
-/// Watch's configuration. `watchEnabled` follows the mode chosen in Settings
-/// and applies on relaunch; Watch restarts itself when anything else here
-/// changes. The watched process list and the ntfy server have no Settings UI:
-/// set them with `defaults write sg.tk.JustNow <key> <value>`.
+/// Watch's configuration as it runs. `watchEnabled` follows the mode chosen in
+/// Settings and applies on relaunch; Watch restarts itself when anything else
+/// changes. Where alerts go and who may answer them comes from
+/// `WatchProtectedSettings`; the rest is preferences. The watched process list
+/// has no Settings UI: set it with
+/// `defaults write sg.tk.JustNow watchApprovalProcessNames -array <names>`.
 nonisolated struct WatchSettings: Equatable, Sendable {
     enum Key {
         static let isEnabled = "watchEnabled"
@@ -69,34 +71,28 @@ nonisolated struct WatchSettings: Equatable, Sendable {
         return ntfyReplyTopic.map { .ntfyReply(server: ntfyServer, topic: $0) }
     }
 
-    static func load(from defaults: UserDefaults = .standard) -> WatchSettings {
+    static func load(from defaults: UserDefaults = .standard, protected: WatchProtectedSettings) -> WatchSettings {
         var settings = WatchSettings()
         settings.isEnabled = defaults.bool(forKey: Key.isEnabled)
         if let names = defaults.stringArray(forKey: Key.processNames), !names.isEmpty {
             settings.processNames = names
         }
-        if let server = defaults.string(forKey: Key.ntfyServer).flatMap(URL.init(string:)) {
-            settings.ntfyServer = server
-        }
-        settings.ntfyTopic = nonEmpty(defaults.string(forKey: Key.ntfyTopic))
-        settings.ntfyReplyTopic = nonEmpty(defaults.string(forKey: Key.ntfyReplyTopic))
         if defaults.object(forKey: Key.includesScreenshot) != nil {
             settings.includesScreenshot = defaults.bool(forKey: Key.includesScreenshot)
         }
-        settings.remotePressProcessNames = Set(defaults.stringArray(forKey: Key.remotePressProcessNames) ?? [])
+        settings.ntfyServer = webURL(from: protected.ntfyServer) ?? defaultNtfyServer
+        settings.ntfyTopic = nonEmpty(protected.ntfyTopic)
+        settings.ntfyReplyTopic = nonEmpty(protected.ntfyReplyTopic)
+        settings.remotePressProcessNames = protected.remotePressProcessNames
 
         // The endpoint needs a token; without one it stays off rather than open.
-        if defaults.bool(forKey: Key.endpointEnabled),
-           let token = nonEmpty(defaults.string(forKey: Key.endpointToken)) {
-            let storedPort = defaults.integer(forKey: Key.endpointPort)
-            let port = UInt16(exactly: storedPort).flatMap { $0 == 0 ? nil : $0 } ?? defaultEndpointPort
-            let binding = defaults.string(forKey: Key.endpointBinding)
-                .flatMap(WatchEndpointBinding.init(rawValue:)) ?? .localhost
+        if protected.endpointEnabled, let token = nonEmpty(protected.endpointToken) {
+            let port = UInt16(exactly: protected.endpointPort).flatMap { $0 == 0 ? nil : $0 } ?? defaultEndpointPort
             settings.endpoint = Endpoint(
-                binding: binding,
+                binding: protected.endpointBinding,
                 port: port,
                 token: token,
-                publicURL: publicURL(from: defaults.string(forKey: Key.endpointPublicURL))
+                publicURL: webURL(from: protected.endpointPublicURL)
             )
         }
         return settings
@@ -109,44 +105,15 @@ nonisolated struct WatchSettings: Equatable, Sendable {
         URL(string: "http://\(binding.address() ?? "127.0.0.1"):\(port)")!
     }
 
-    /// The address alert buttons call, if the text is one a phone can use.
-    static func publicURL(from text: String?) -> URL? {
+    /// The text as an address JustNow or a phone can call, or nil when it is
+    /// not a full http or https address.
+    static func webURL(from text: String?) -> URL? {
         guard let text = nonEmpty(text?.trimmingCharacters(in: .whitespacesAndNewlines)),
               let url = URL(string: text),
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               url.host() != nil
         else { return nil }
         return url
-    }
-
-    /// The endpoint stays off without a token, so turning it on makes one.
-    static func ensureEndpointToken(in defaults: UserDefaults = .standard) {
-        if nonEmpty(defaults.string(forKey: Key.endpointToken)) == nil {
-            defaults.set(randomHex(words: 4), forKey: Key.endpointToken)
-        }
-    }
-
-    /// Gives Watch its default alert setup: one generated ntfy topic for alerts
-    /// and another for the phone's answers. Topics that exist are kept.
-    static func ensureNtfyTopics(in defaults: UserDefaults = .standard) {
-        for key in [Key.ntfyTopic, Key.ntfyReplyTopic] where nonEmpty(defaults.string(forKey: key)) == nil {
-            defaults.set(generatedNtfyTopic(), forKey: key)
-        }
-    }
-
-    /// A ntfy topic is readable by anyone who knows its name, so the name is
-    /// 128 random bits.
-    static func generatedNtfyTopic() -> String {
-        "justnow-" + randomHex(words: 2)
-    }
-
-    /// `words` times 64 random bits, as hexadecimal.
-    private static func randomHex(words: Int) -> String {
-        var generator = SystemRandomNumberGenerator()
-        return (0..<words).map { _ in
-            let hex = String(UInt64.random(in: .min ... .max, using: &generator), radix: 16)
-            return String(repeating: "0", count: 16 - hex.count) + hex
-        }.joined()
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

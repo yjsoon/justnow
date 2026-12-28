@@ -43,18 +43,10 @@ struct SettingsView: View {
     @AppStorage(WatchSettings.Key.isEnabled) private var watchEnabled: Bool = false
     @State private var showHideIconInfoAlert: Bool = false
     @AppStorage(WatchSettings.Key.includesScreenshot) private var watchIncludesScreenshot: Bool = true
-    @AppStorage(WatchSettings.Key.endpointEnabled) private var watchEndpointEnabled: Bool = false
-    @AppStorage(WatchSettings.Key.endpointBinding)
-    private var watchEndpointBinding: String = WatchEndpointBinding.localhost.rawValue
-    @AppStorage(WatchSettings.Key.endpointPort)
-    private var watchEndpointPort: Int = Int(WatchSettings.defaultEndpointPort)
-    @AppStorage(WatchSettings.Key.endpointPublicURL) private var watchEndpointPublicURL: String = ""
+    @Bindable private var watchStore = WatchSettingsStore.shared
     @State private var watchStatus: WatchStatus = .current
     @State private var watchHasScreenRecording = CGPreflightScreenCaptureAccess()
     @State private var watchEndpointStatus: WatchEndpointStatus?
-    /// Bumped when the allowlist changes, which is stored as an array and so
-    /// has no `@AppStorage` to redraw its switches.
-    @State private var watchAllowlistRevision = 0
 
     var context: SettingsContext = SettingsContext()
 
@@ -245,11 +237,25 @@ struct SettingsView: View {
             Section("Phone alerts") {
                 WatchPhoneSetupRows()
 
+                TextField(
+                    "ntfy server",
+                    text: $watchStore.protected.ntfyServer,
+                    prompt: Text(WatchSettings.defaultNtfyServer.absoluteString)
+                )
+
+                if !watchStore.protected.ntfyServer.isEmpty,
+                   WatchSettings.webURL(from: watchStore.protected.ntfyServer) == nil {
+                    Text("Enter the server's address in full, starting with https://. Until then alerts use \(watchNtfyServerName).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Toggle("Include a picture of the prompt", isOn: $watchIncludesScreenshot)
             }
 
             Section("Answer from your phone") {
-                ForEach(WatchSettings.load().processNames, id: \.self) { processName in
+                ForEach(watchSettings.processNames, id: \.self) { processName in
                     let kind = ApprovalWindowScanner.promptKind(ofProcess: processName)
                     Toggle(isOn: watchRemotePressBinding(for: processName)) {
                         Text(kind.title)
@@ -263,6 +269,13 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let watchStorageWarning {
+                    Text(watchStorageWarning)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section("How answers reach this Mac") {
@@ -271,17 +284,17 @@ struct SettingsView: View {
                     Text("Local endpoint").tag(true)
                 }
 
-                if watchEndpointEnabled {
-                    Picker("Listen on", selection: $watchEndpointBinding) {
-                        Text("This Mac only").tag(WatchEndpointBinding.localhost.rawValue)
-                        Text("Tailscale").tag(WatchEndpointBinding.tailscale.rawValue)
+                if watchStore.protected.endpointEnabled {
+                    Picker("Listen on", selection: $watchStore.protected.endpointBinding) {
+                        Text("This Mac only").tag(WatchEndpointBinding.localhost)
+                        Text("Tailscale").tag(WatchEndpointBinding.tailscale)
                     }
 
                     TextField("Port", value: watchEndpointPortBinding, format: .number.grouping(.never))
 
                     TextField(
                         "Address your phone uses",
-                        text: $watchEndpointPublicURL,
+                        text: $watchStore.protected.endpointPublicURL,
                         prompt: Text(watchDefaultEndpointAddress)
                     )
 
@@ -298,7 +311,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .task(id: watchEndpointEnabled) {
+            .task(id: watchStore.protected.endpointEnabled) {
                 // The listener opens, fails and recovers on its own schedule.
                 while !Task.isCancelled {
                     watchEndpointStatus = context.watchEndpointStatus()
@@ -355,34 +368,33 @@ struct SettingsView: View {
         }
     }
 
+    private var watchSettings: WatchSettings {
+        .load(protected: watchStore.protected)
+    }
+
     private func watchRemotePressBinding(for processName: String) -> Binding<Bool> {
-        let key = WatchSettings.Key.remotePressProcessNames
-        return Binding(
-            get: {
-                _ = watchAllowlistRevision
-                return (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(processName)
-            },
+        Binding(
+            get: { watchStore.protected.remotePressProcessNames.contains(processName) },
             set: { isAllowed in
-                var names = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
                 if isAllowed {
-                    names.insert(processName)
+                    watchStore.protected.remotePressProcessNames.insert(processName)
                 } else {
-                    names.remove(processName)
+                    watchStore.protected.remotePressProcessNames.remove(processName)
                 }
-                UserDefaults.standard.set(names.sorted(), forKey: key)
-                watchAllowlistRevision += 1
             }
         )
     }
 
     private var watchEndpointEnabledBinding: Binding<Bool> {
         Binding(
-            get: { watchEndpointEnabled },
+            get: { watchStore.protected.endpointEnabled },
             set: { isEnabled in
+                var protected = watchStore.protected
                 if isEnabled {
-                    WatchSettings.ensureEndpointToken()
+                    protected.ensureEndpointToken()
                 }
-                watchEndpointEnabled = isEnabled
+                protected.endpointEnabled = isEnabled
+                watchStore.protected = protected
             }
         )
     }
@@ -390,10 +402,10 @@ struct SettingsView: View {
     /// Keeps a port that cannot be listened on from being saved.
     private var watchEndpointPortBinding: Binding<Int> {
         Binding(
-            get: { watchEndpointPort },
+            get: { watchStore.protected.endpointPort },
             set: { port in
                 if (1...Int(UInt16.max)).contains(port) {
-                    watchEndpointPort = port
+                    watchStore.protected.endpointPort = port
                 }
             }
         )
@@ -401,24 +413,37 @@ struct SettingsView: View {
 
     /// What alert buttons call when the address field is left empty.
     private var watchDefaultEndpointAddress: String {
-        let binding = WatchEndpointBinding(rawValue: watchEndpointBinding) ?? .localhost
-        return WatchSettings.defaultPublicURL(binding: binding, port: UInt16(clamping: watchEndpointPort))
-            .absoluteString
+        WatchSettings.defaultPublicURL(
+            binding: watchStore.protected.endpointBinding,
+            port: UInt16(clamping: watchStore.protected.endpointPort)
+        ).absoluteString
     }
 
     private var watchAnswerRouteNote: String {
-        guard watchEndpointEnabled else {
+        guard watchStore.protected.endpointEnabled else {
             return "Taps pass through \(watchNtfyServerName) on a second private topic, and nothing on this Mac is reachable from outside. Anyone who learns your alert topic could answer as well as read."
         }
-        if !watchEndpointPublicURL.isEmpty, WatchSettings.publicURL(from: watchEndpointPublicURL) == nil {
+        let address = watchStore.protected.endpointPublicURL
+        if !address.isEmpty, WatchSettings.webURL(from: address) == nil {
             return "Enter the address in full, starting with http:// or https://. Until then alerts use \(watchDefaultEndpointAddress)."
         }
         return "Taps go straight to this Mac and not through \(watchNtfyServerName), so your phone has to reach the address above. While the endpoint is not listening, alerts arrive without buttons."
     }
 
     private var watchNtfyServerName: String {
-        let server = WatchSettings.load().ntfyServer
+        let server = watchSettings.ntfyServer
         return server.host() ?? server.absoluteString
+    }
+
+    /// Says so when the settings above are not where only JustNow can reach them.
+    private var watchStorageWarning: String? {
+        if watchStore.isUnreadable {
+            return "JustNow could not read its Watch settings from the Keychain, so changes here are not saved. Relaunch JustNow to try again."
+        }
+        if !watchStore.isProtected {
+            return "This build of JustNow is not signed to keep Watch's settings in the Keychain, so other apps on this Mac can read and change them."
+        }
+        return nil
     }
 
     /// Watch is the one feature that sends screen content off this Mac, so

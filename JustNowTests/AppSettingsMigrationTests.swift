@@ -151,7 +151,7 @@ final class AppSettingsMigrationTests: XCTestCase {
             mode.store(in: defaults)
 
             XCTAssertEqual(AppMode.stored(in: defaults), mode)
-            XCTAssertEqual(WatchSettings.load(from: defaults).isEnabled, mode != .rewind)
+            XCTAssertEqual(WatchSettings.load(from: defaults, protected: WatchProtectedSettings()).isEnabled, mode != .rewind)
         }
     }
 

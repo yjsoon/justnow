@@ -8,7 +8,7 @@ import Network
 
 /// Which interface the endpoint listens on. There is deliberately no "all
 /// interfaces" case: the endpoint presses buttons on this Mac.
-nonisolated enum WatchEndpointBinding: String, Sendable {
+nonisolated enum WatchEndpointBinding: String, Codable, Sendable {
     case localhost
     case tailscale
 

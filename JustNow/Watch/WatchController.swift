@@ -20,7 +20,7 @@ final class WatchController {
     private var diagnostics: any DiagnosticsLogSink = DiagnosticsLog.shared
 
     static func startIfEnabled(
-        settings: WatchSettings = .load(),
+        settings: WatchSettings,
         diagnostics: any DiagnosticsLogSink = DiagnosticsLog.shared,
         onStatusChange: @escaping @MainActor @Sendable (WatchStatus) -> Void = { _ in }
     ) -> WatchController? {
