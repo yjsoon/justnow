@@ -7,6 +7,9 @@ All notable changes to JustNow will be documented in this file.
 ### Added
 - A local MCP server (`Scripts/justnow-mcp.py`) lets an agent on the same Mac search recent recognized screen text, list captures, read one capture's text, and check recording and Screen Recording permission. It does not return images or the history database.
 
+### Fixed
+- Finish removing cleared history from disk when another program was still reading it during Clear History. JustNow now remembers the unfinished clean-up and completes it while it runs, when it quits, or at its next launch.
+
 ## [1.5.12] - 2026-12-28
 
 ### Changed

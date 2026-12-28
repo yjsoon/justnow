@@ -797,6 +797,10 @@ actor HybridFrameRepository: FrameRepository {
         await disk.flush()
     }
 
+    func retryPendingCleanup(lockWaitMilliseconds: Int32) async {
+        await disk.retryPendingCleanup(lockWaitMilliseconds: lockWaitMilliseconds)
+    }
+
     private func recordExactDuplicate(
         _ frame: StoredFrame,
         jpegData: Data,

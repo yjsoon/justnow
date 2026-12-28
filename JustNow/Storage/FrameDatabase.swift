@@ -60,6 +60,10 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
     let url: URL
     private var db: OpaquePointer?
     private let durableCommitHook: FrameDatabaseCommitHook?
+    private static let busyTimeoutMilliseconds: Int32 = 5_000
+    /// `store_meta` key present while a clear still owes the disk its
+    /// cleanup; see `finishPendingCleanup`. Its value is the outstanding step.
+    private static let pendingCleanupKey = "pending_cleanup"
 
     init(url: URL, durableCommitHook: FrameDatabaseCommitHook? = nil) throws {
         self.url = url
@@ -79,7 +83,7 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
 
         db = connection
         do {
-            sqlite3_busy_timeout(connection, 5_000)
+            sqlite3_busy_timeout(connection, Self.busyTimeoutMilliseconds)
             try execute("PRAGMA journal_mode=WAL;")
             // NORMAL avoids an fsync for every high-frequency capture. WAL
             // remains consistent after a crash, but the latest committed
@@ -742,16 +746,57 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
             try execute("DELETE FROM frame_spans;")
             try execute("DELETE FROM frames;")
             try execute("DELETE FROM capture_sessions;")
+            // Recorded with the delete, so a kill before the cleanup still
+            // leaves the request for the next launch.
+            try setMetadataValue("vacuum", for: Self.pendingCleanupKey)
         }
     }
 
-    /// Rewrites the file and empties the WAL so cleared rows do not linger in
-    /// free pages or the log. Both steps always run; the first failure throws.
-    func compactAfterClear() throws {
+    /// Finishes what a clear owes the disk: rewrites the file and empties the
+    /// WAL so cleared rows do not linger in free pages or the log. Another
+    /// process reading the database can hold the truncation off for longer
+    /// than this connection waits, so the request stays in `store_meta` until
+    /// both steps have succeeded and the caller retries it. Only the
+    /// outstanding step runs: once the rewrite is done, a retry is one
+    /// checkpoint. The truncation is attempted even when the rewrite fails;
+    /// the first failure throws.
+    ///
+    /// `lockWaitMilliseconds` replaces the connection's wait for readers for
+    /// this attempt. Returns false when no cleanup was pending.
+    @discardableResult
+    func finishPendingCleanup(lockWaitMilliseconds: Int32? = nil) throws -> Bool {
+        guard let step = try metadataValue(for: Self.pendingCleanupKey) else { return false }
+        if let lockWaitMilliseconds {
+            sqlite3_busy_timeout(db, lockWaitMilliseconds)
+        }
+        defer {
+            if lockWaitMilliseconds != nil {
+                sqlite3_busy_timeout(db, Self.busyTimeoutMilliseconds)
+            }
+        }
         var firstError: Error?
-        do { try execute("VACUUM;") } catch { firstError = error }
-        do { try checkpoint(truncate: true) } catch { firstError = firstError ?? error }
+        var rewritten = step == "truncate"
+        if !rewritten {
+            do {
+                try execute("VACUUM;")
+                try setMetadataValue("truncate", for: Self.pendingCleanupKey)
+                rewritten = true
+            } catch {
+                firstError = error
+            }
+        }
+        do {
+            try checkpoint(truncate: true)
+            if rewritten {
+                try execute("DELETE FROM store_meta WHERE key = '\(Self.pendingCleanupKey)';")
+                // Removing the request is the only thing in the log now.
+                try? checkpoint(truncate: true)
+            }
+        } catch {
+            firstError = firstError ?? error
+        }
         if let firstError { throw firstError }
+        return true
     }
 
     func storageStatistics(

@@ -193,6 +193,10 @@ class FrameBuffer {
     private var duplicatePolicy: DuplicateFramePolicy = .standard
     private var lastPruneCheck: Date = .distantPast
     private let pruneInterval: TimeInterval = 30
+    private var lastPendingCleanupRetry: Date = .distantPast
+    /// How long a periodic retry of a clear's disk cleanup waits for another
+    /// process to finish reading. Quit and launch use each store's full wait.
+    private let pendingCleanupRetryLockWaitMilliseconds: Int32 = 250
     private var ocrIndexingPolicy: OCRIndexingPolicy = .disabled
     private var ocrFrameQueue = OCRFrameQueue()
     /// Each task keeps its own count so a cancelled older task cannot erase a
@@ -1198,6 +1202,7 @@ class FrameBuffer {
             DiagnosticsLog.shared.log("Capture", "Failed to retry capture history close while flushing: \(detail)")
         }
         await frameRepository.flush()
+        await textCache.finishPendingCleanup()
     }
 
     // MARK: - Private
@@ -1542,6 +1547,18 @@ class FrameBuffer {
 
     private func pruneIfNeeded() async {
         await prune(force: false)
+        await retryPendingCleanupIfDue()
+    }
+
+    /// Kept out of `prune` so its awaits cannot land between the pruning
+    /// pause check and the prune. Both calls do nothing unless a clear's disk
+    /// cleanup is still pending.
+    private func retryPendingCleanupIfDue() async {
+        let now = Date()
+        guard now.timeIntervalSince(lastPendingCleanupRetry) >= pruneInterval else { return }
+        lastPendingCleanupRetry = now
+        await frameRepository.retryPendingCleanup(lockWaitMilliseconds: pendingCleanupRetryLockWaitMilliseconds)
+        await textCache.finishPendingCleanup(lockWaitMilliseconds: pendingCleanupRetryLockWaitMilliseconds)
     }
 
     private func prune(force: Bool) async {

@@ -2490,6 +2490,49 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.frameCount, 1)
     }
 
+    /// A reader that outlasts the clear leaves its disk cleanup pending; see
+    /// `TextCacheTests` and `FrameStoreTests`. Quit must finish it.
+    func testQuitFlushFinishesTheCleanupAClearCouldNotFinish() async throws {
+        let marker = "zqxheldmarker2718"
+        let databaseURL = directory.appendingPathComponent("text_cache.sqlite")
+        let buffer = try await makeBuffer()
+        await buffer.textCache.setText("\(marker) text", for: UUID())
+        let reader = try HeldSQLiteReader(databaseURL: databaseURL, sql: "SELECT text FROM frame_text;")
+
+        // The history is gone, so the clear succeeds.
+        try await buffer.clear()
+        reader.release()
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL).isEmpty)
+
+        await buffer.flushCaches()
+
+        XCTAssertEqual(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL), [])
+        XCTAssertNil(try SQLiteStoreFiles.text("SELECT step FROM pending_cleanup;", databaseURL: databaseURL))
+    }
+
+    /// While the app keeps running, the next capture's maintenance retries it.
+    func testNextCaptureRetriesTheCleanupAClearCouldNotFinish() async throws {
+        let pendingStep = "SELECT value FROM store_meta WHERE key = 'pending_cleanup';"
+        let databaseURL = directory.appendingPathComponent("frames.sqlite")
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .hybridRAM(byteCap: HistoryStorageMode.defaultHybridByteCap)
+        )
+        try await buffer.beginCaptureSession(at: Date(timeIntervalSince1970: 0))
+        let reader = try HeldSQLiteReader(databaseURL: databaseURL, sql: "SELECT value FROM store_meta;")
+
+        try await buffer.clear()
+        reader.release()
+        XCTAssertEqual(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL), "truncate")
+
+        await buffer.addFrameSync(try makeStructuredImage(seed: 1), timestamp: Date(), display: nil)
+
+        XCTAssertEqual(buffer.frameCount, 1)
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL))
+    }
+
     /// A capture timestamped before the fresh post-clear session must neither
     /// deadlock nor leak back into cleared history.
     func testClearDuringPendingSyncIngestDoesNotCrossTheNewSessionBoundary() async throws {
