@@ -41,7 +41,10 @@ nonisolated final class UnicodeContainsPrefilter {
     private let bmpMasks = UnsafeMutablePointer<UInt64>.allocate(capacity: 0x1_0000)
     private var astralMasks: [UInt32: UInt64] = [:]
 
+    let token: String
+
     init(token: String) {
+        self.token = token
         var anchorPositions: [Unicode.Scalar: UInt64] = [:]
         var simple: [Bool] = []
         for character in token.prefix(Self.maxPositions) {

@@ -159,6 +159,8 @@ nonisolated struct FrameJPEGEncoder: Sendable {
 @MainActor
 class FrameBuffer {
     private var frames: [StoredFrame] = []
+    // Browsing rows can share a physical frame, even at the same timestamp.
+    private var browsingSpanIDs: [UUID] = []
     private var frameLookup: [UUID: StoredFrame] = [:]
     private var timelineEntries: [TimelineEntry] = []
     /// SQLite returns equal-time spans in durable insertion order. Preserve
@@ -168,6 +170,8 @@ class FrameBuffer {
     /// Background OCR is deliberately durable-only in hybrid mode. Volatile
     /// payloads remain available for direct text grab and image viewing.
     private var durablePhysicalFrameIDs: Set<UUID> = []
+    // Admission may advance past the published timeline until the next upsert.
+    private var timelineObservations: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
     private var lastAcceptedObservation: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
     /// Hybrid mode only. A capture whose pixels are byte-identical to the
     /// previous one reuses its JPEG instead of encoding again (about 24 ms at
@@ -584,61 +588,35 @@ class FrameBuffer {
     ) -> [TimelineEntry] {
         guard !sourceEntries.isEmpty else { return [] }
 
-        var candidates: [TimelineEntry]
-        if let maximumAge {
-            let cutoff = now.addingTimeInterval(-maximumAge)
-            candidates = sourceEntries.filter { $0.span.observedThroughAt >= cutoff }
-        } else {
-            candidates = sourceEntries
-        }
-        if let displayID {
-            candidates = candidates.filter { entry in
-                if let entryDisplayID = entry.span.displayID {
-                    return entryDisplayID == displayID
-                }
-                return includeLegacyFrames
-            }
-        }
-
-        var filtered: [TimelineEntry] = []
+        let cutoff = maximumAge.map { now.addingTimeInterval(-$0) }
+        var positions: [Int] = []
         var lastHashByDisplay: [CaptureDisplayKey: UInt64] = [:]
 
-        for entry in candidates {
-            let displayKey = CaptureDisplayKey(entry.span.displayID)
-            let age = now.timeIntervalSince(entry.span.observedThroughAt)
-
-            // Keep every logical span in the recent window.
-            if age <= recentWindow {
-                filtered.append(entry)
-                if entry.frame.hash == 0 {
-                    lastHashByDisplay.removeValue(forKey: displayKey)
-                } else {
-                    lastHashByDisplay[displayKey] = entry.frame.hash
-                }
+        for i in sourceEntries.indices {
+            let end = sourceEntries[i].span.observedThroughAt
+            if let cutoff {
+                guard end >= cutoff else { continue }
+            }
+            let display = sourceEntries[i].span.displayID
+            if let displayID, display != displayID, !(includeLegacyFrames && display == nil) {
                 continue
             }
 
-            // Legacy frames without hash (hash=0) always kept, reset comparison chain
-            guard entry.frame.hash != 0 else {
-                filtered.append(entry)
-                lastHashByDisplay.removeValue(forKey: displayKey)
+            // Legacy rows have their own chain. A missing hash resets only
+            // that display, and recent rows always advance its baseline.
+            let key = CaptureDisplayKey(display)
+            let hash = sourceEntries[i].frame.hash
+            let recent = now.timeIntervalSince(end) <= recentWindow
+            if !recent, hash != 0, let previous = lastHashByDisplay[key],
+               PerceptualHash.hammingDistance(hash, previous) <= hashThreshold {
                 continue
             }
-
-            // Use stronger dedupe only once frames age out of the recent navigation window.
-            let threshold = hashThreshold
-
-            // Keep if different enough from last kept frame
-            let isDifferent = lastHashByDisplay[displayKey].map {
-                PerceptualHash.hammingDistance(entry.frame.hash, $0) > threshold
-            } ?? true
-            if isDifferent {
-                filtered.append(entry)
-                lastHashByDisplay[displayKey] = entry.frame.hash
-            }
+            positions.append(i)
+            lastHashByDisplay[key] = hash == 0 ? nil : hash
         }
 
-        return filtered
+        if positions.count == sourceEntries.count { return sourceEntries }
+        return positions.map { sourceEntries[$0] }
     }
 
     /// Displays that have at least one frame in the buffer. Ordered by most
@@ -1050,6 +1028,8 @@ class FrameBuffer {
         lastAcceptedObservation.removeAll()
         lastEncodedCapture.removeAll()
         frames.removeAll()
+        browsingSpanIDs.removeAll()
+        timelineObservations.removeAll()
         frameLookup.removeAll()
         decodedCacheGeneration += 1
         thumbnailCache.removeAllObjects()
@@ -1225,7 +1205,8 @@ class FrameBuffer {
     private func loadPersistedFrames() async {
         timelineEntries = await frameRepository.orderedTimeline()
         timelineOrderBySpanID = Dictionary(
-            uniqueKeysWithValues: timelineEntries.enumerated().map { ($0.element.span.id, $0.offset) }
+            timelineEntries.enumerated().map { ($0.element.span.id, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
         )
         nextTimelineOrder = timelineEntries.count
         durablePhysicalFrameIDs = Set(timelineEntries.map(\.frame.id))
@@ -1572,19 +1553,10 @@ class FrameBuffer {
         }
         lastPruneCheck = now
 
-        let retentionFrames = timelineEntries.map { entry in
-            StoredFrame(
-                id: entry.span.id,
-                timestamp: entry.span.observedThroughAt,
-                hash: entry.frame.hash,
-                displayID: entry.span.displayID,
-                displayName: entry.span.displayName
-            )
-        }.sorted { $0.timestamp < $1.timestamp }
-        let spanIDsToPrune = retentionManager.framesToPrune(
-            frames: retentionFrames,
-            currentTime: now
-        )
+        guard let spanIDsToPrune = retentionManager.spansToPrune(entries: timelineEntries, currentTime: now) else {
+            captureLogger.error("Skipping retention for invalid timestamps or policy")
+            return
+        }
         guard !spanIDsToPrune.isEmpty else { return }
 
         let candidateFrameIDs = Set(
@@ -1634,22 +1606,7 @@ class FrameBuffer {
     private func applyRepositoryEffects(_ effects: FrameRepositoryEffects) async {
         await applyRepositoryInvalidation(effects.invalidation)
 
-        var timelineChanged = false
-        for entry in effects.timelineUpserts {
-            if let index = timelineEntries.firstIndex(where: { $0.span.id == entry.span.id }) {
-                timelineEntries[index] = entry
-            } else {
-                timelineOrderBySpanID[entry.span.id] = nextTimelineOrder
-                nextTimelineOrder += 1
-                timelineEntries.append(entry)
-            }
-            timelineChanged = true
-        }
-        if timelineChanged {
-            sortTimelineEntries()
-            rebuildBrowsingProjection()
-            rebuildAcceptedObservationBaselines()
-        }
+        applyTimelineUpserts(effects.timelineUpserts)
 
         var newlyDurableToEnqueue: [StoredFrame] = []
         for entry in effects.newlyDurableEntries {
@@ -1672,11 +1629,7 @@ class FrameBuffer {
             // having observed the same compound transition.
             guard let frameID,
                   await textCache.hasCachedRecord(for: frameID) else { continue }
-            let timestamp = timelineEntries.lazy
-                .filter { $0.frame.id == frameID }
-                .map(\.span.observedThroughAt)
-                .max()
-            if let timestamp {
+            if let timestamp = frameLookup[frameID]?.timestamp {
                 cacheTimestamps[frameID] = max(cacheTimestamps[frameID] ?? .distantPast, timestamp)
             }
         }
@@ -1726,15 +1679,69 @@ class FrameBuffer {
         await textCache.removeText(forFrameIDs: durableFinalFrameIDs)
     }
 
-    private func rebuildBrowsingProjection() {
-        frames = timelineEntries
-            .sorted {
-                if $0.span.observedThroughAt != $1.span.observedThroughAt {
-                    return $0.span.observedThroughAt < $1.span.observedThroughAt
-                }
-                return persistedOrderPrecedes($0, $1)
+    private func applyTimelineUpserts(_ entries: [TimelineEntry]) {
+        guard !entries.isEmpty else { return }
+        if entries.count == 1, applyOrderedUpsert(entries[0]) { return }
+
+        for entry in entries {
+            if let index = timelineEntries.indices.first(where: { timelineEntries[$0].id == entry.id }) {
+                timelineEntries[index] = entry
+            } else {
+                appendTimelineEntry(entry)
             }
-            .map(Self.browsingFrame(from:))
+        }
+        sortTimelineEntries()
+        rebuildBrowsingProjection()
+        rebuildAcceptedObservationBaselines()
+    }
+
+    private func appendTimelineEntry(_ entry: TimelineEntry) {
+        timelineOrderBySpanID[entry.id] = nextTimelineOrder
+        nextTimelineOrder += 1
+        timelineEntries.append(entry)
+    }
+
+    /// A new row wins equal-time ties in both projections. An extension
+    /// retains its insertion order, so only move it to a strictly newer end.
+    private func applyOrderedUpsert(_ entry: TimelineEntry) -> Bool {
+        guard timelineOrderBySpanID.count == timelineEntries.count else { return false }
+        let end = entry.span.observedThroughAt
+        if timelineOrderBySpanID[entry.id] == nil {
+            if let last = timelineEntries.last, entry.span.startedAt < last.span.startedAt { return false }
+            if let last = frames.last, end < last.timestamp { return false }
+            appendTimelineEntry(entry)
+        } else {
+            guard let last = frames.last, end > last.timestamp,
+                  let index = timelineEntries.indices.last(where: { timelineEntries[$0].id == entry.id }),
+                  let browsingIndex = browsingSpanIDs.lastIndex(of: entry.id) else { return false }
+            let old = timelineEntries[index]
+            guard old.span.startedAt == entry.span.startedAt,
+                  old.span.displayID == entry.span.displayID,
+                  old.frame.id == entry.frame.id else { return false }
+            timelineEntries[index] = entry
+            browsingSpanIDs.remove(at: browsingIndex)
+            frames.remove(at: browsingIndex)
+        }
+
+        let frame = Self.browsingFrame(from: entry)
+        browsingSpanIDs.append(entry.id)
+        frames.append(frame)
+        frameLookup[frame.id] = frame
+        lastAcceptedObservation = timelineObservations
+        recordAcceptedObservation(hash: frame.hash, timestamp: end, displayID: frame.displayID)
+        timelineObservations = lastAcceptedObservation
+        return true
+    }
+
+    private func rebuildBrowsingProjection() {
+        let ordered = timelineEntries.sorted {
+            if $0.span.observedThroughAt != $1.span.observedThroughAt {
+                return $0.span.observedThroughAt < $1.span.observedThroughAt
+            }
+            return persistedOrderPrecedes($0, $1)
+        }
+        browsingSpanIDs = ordered.map(\.id)
+        frames = ordered.map(Self.browsingFrame(from:))
         frameLookup.removeAll(keepingCapacity: true)
         for frame in frames {
             frameLookup[frame.id] = frame
@@ -1766,6 +1773,7 @@ class FrameBuffer {
                 displayID: entry.span.displayID
             )
         }
+        timelineObservations = lastAcceptedObservation
     }
 
     private func recordAcceptedObservation(hash: UInt64, timestamp: Date, displayID: UUID?) {
