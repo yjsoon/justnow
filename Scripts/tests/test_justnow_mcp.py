@@ -56,15 +56,19 @@ class JustNowMCPTests(unittest.TestCase):
             """
         )
 
-    def add(self, capture_id, captured_at, text):
+    def add(self, capture_id, captured_at, text, last_seen_at=None):
         self.frames.execute(
             "INSERT INTO frames (id, captured_at, filename, file_size, display_name) VALUES (?, ?, ?, ?, ?)",
             (capture_id, captured_at, SECRET_FILENAME, 1234, "Synthetic Display"),
         )
         self.show(capture_id, captured_at, captured_at + 2)
-        self.text.execute("INSERT INTO frame_text VALUES (?, ?, ?)", (capture_id, captured_at, text))
-        self.text.execute("INSERT INTO frame_text_fts VALUES (?, ?)", (capture_id, text))
         self.frames.commit()
+        # JustNow stamps a capture's text with the last time the capture was seen on screen.
+        self.add_text(capture_id, captured_at if last_seen_at is None else last_seen_at, text)
+
+    def add_text(self, capture_id, last_seen_at, text):
+        self.text.execute("INSERT INTO frame_text VALUES (?, ?, ?)", (capture_id, last_seen_at, text))
+        self.text.execute("INSERT INTO frame_text_fts VALUES (?, ?)", (capture_id, text))
         self.text.commit()
 
     def show(self, capture_id, started_at, observed_through_at):
@@ -113,12 +117,19 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(match["displayName"], "Synthetic Display")
         self.assertIn("synthetic text", match["snippet"])
 
+        # A read that outlasts JustNow's wait for readers is cut off, so it cannot
+        # keep a cleared history's text on disk.
+        self.addCleanup(setattr, mcp, "MAX_READ_SECONDS", mcp.MAX_READ_SECONDS)
+        mcp.MAX_READ_SECONDS = 0
+        self.assertEqual(self.call("search_screen_history", query="common"), mcp.TOO_SLOW)
+        self.assertEqual(self.text.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+
     def test_search_handles_punctuation_and_since(self):
         self.add("ARROW", 1_000, "x -> y pipeline")
         self.add("MARCH-1", 2_000, "Invoice March total")
         self.add("CODE", 3_000, "C++ compiler calls foo::bar()")
         self.add("SYMBOL", 4_000, "price → up")
-        self.add("MARCH-2", 5_000, "Invoice due in March")
+        self.add("MARCH-2", 2_500, "Invoice due in March", last_seen_at=5_000)
 
         self.assertEqual(self.search("->"), ["ARROW"])
         self.assertEqual(self.search("pipeline ->"), ["ARROW"])
@@ -127,6 +138,15 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(self.search("foo::bar"), ["CODE"])
         self.assertEqual(self.search("→"), ["SYMBOL"])
         self.assertIn("x -> y", self.call("search_screen_history", query="->")["matches"][0]["snippet"])
+        # MARCH-2 was captured before SYMBOL and was last on screen after it.
+        newest = self.call("search_screen_history", query="invoice")["matches"][0]
+        self.assertEqual(
+            (newest["captureId"], newest["capturedAt"], newest["lastSeenAt"]),
+            ("MARCH-2", "1970-01-01T00:41:40Z", "1970-01-01T01:23:20Z"),
+        )
+        self.assertEqual(
+            self.call("read_capture_text", capture_id="MARCH-2")["capturedAt"], "1970-01-01T00:41:40Z"
+        )
 
         self.assertEqual(self.search("invoice", since="1970-01-01T01:23:20Z"), ["MARCH-2"])
         self.assertEqual(self.search("invoice", since="1970-01-01T09:23:21+08:00"), [])
@@ -162,6 +182,34 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(
             self.call("read_capture_text", capture_id="MISSING"),
             "No recognized text is stored for that capture",
+        )
+
+    def test_text_of_a_capture_that_left_the_history_is_not_returned(self):
+        # JustNow can leave text behind for a capture it has dropped, and hides it itself.
+        self.add("KEPT", 1_000, "leftover kept ->")
+        self.add("DROPPED", 2_000, "leftover dropped 東京 ->")
+        self.add_text("NEVER-STORED", 3_000, "leftover never stored 東京 ->")
+        self.frames.execute("DELETE FROM frame_spans WHERE frame_id = 'DROPPED'")
+        self.frames.execute("DELETE FROM frames WHERE id = 'DROPPED'")
+        self.frames.commit()
+
+        self.assertEqual(self.search("leftover"), ["KEPT"])
+        self.assertEqual(self.search("leftover 東京"), [])
+        self.assertEqual(self.search("->"), ["KEPT"])
+        self.assertEqual(self.search("leftover", since="1970-01-01T00:00:00Z"), ["KEPT"])
+        for gone in ("DROPPED", "NEVER-STORED"):
+            self.assertEqual(
+                self.call("read_capture_text", capture_id=gone),
+                "No recognized text is stored for that capture",
+            )
+        self.assertEqual(self.call("read_capture_text", capture_id="KEPT")["text"], "leftover kept ->")
+
+        # Without frames.sqlite nothing says which captures remain, so no text is returned.
+        self.frames.close()
+        (self.root / "frames.sqlite").unlink()
+        self.assertEqual(
+            self.call("search_screen_history", query="leftover"),
+            "JustNow history database is not available",
         )
 
     def test_reads_a_database_the_app_holds_open_with_an_empty_wal(self):
@@ -219,7 +267,7 @@ class JustNowMCPTests(unittest.TestCase):
 
     def test_stdio_session_survives_bad_requests(self):
         (self.root / "agent-status.json").write_text('{"recording": ["on"]}')
-        self.add("ONE", 1_000, "stdio text")
+        self.add("ONE", 1_000, "stdio text 東京")
         def call(name, **arguments):
             return {"name": name, "arguments": arguments}
 
@@ -234,6 +282,7 @@ class JustNowMCPTests(unittest.TestCase):
             (7, "resources/list", None),
             (8, "initialize", 5),
             (9, "tools/call", call("search_screen_history", query="stdio", since="1970-01-01T00:00:00Z")),
+            (10, "tools/call", call("search_screen_history", query="東京")),
         ]
         lines = []
         for identifier, method, params in requests:
@@ -242,18 +291,20 @@ class JustNowMCPTests(unittest.TestCase):
                 message["id"] = identifier
             if params is not None:
                 message["params"] = params
-            lines.append(json.dumps(message))
-        lines.insert(3, "this is not json")
+            lines.append(message)
+        lines = [json.dumps(line, ensure_ascii=False).encode("utf-8") for line in lines]
+        lines.insert(3, b"this is not json, nor UTF-8: \xff")
+        # The client's locale is not UTF-8. MCP messages still are.
         completed = subprocess.run(
             [sys.executable, str(SCRIPT)],
-            input="\n".join(lines) + "\n",
+            input=b"\n".join(lines) + b"\n",
             capture_output=True,
-            text=True,
             timeout=30,
+            env={**os.environ, "PYTHONIOENCODING": "latin-1"},
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         replies = [json.loads(line) for line in completed.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, 2, None, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual([reply["id"] for reply in replies], [1, 2, None, 3, 4, 5, 6, 7, 8, 9, 10])
         self.assertEqual(
             [tool["name"] for tool in replies[1]["result"]["tools"]],
             ["search_screen_history", "list_recent_captures", "read_capture_text", "get_app_status"],
@@ -266,7 +317,8 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(replies[7]["error"]["code"], -32601)
         self.assertIn("error", replies[2])
         self.assertIn("error", replies[8])
-        self.assertIn("stdio text", replies[9]["result"]["content"][0]["text"])
+        for found in replies[9:11]:
+            self.assertIn("stdio text 東京", found["result"]["content"][0]["text"])
 
     def test_missing_store_is_an_error_and_is_not_created(self):
         missing = self.root / "never-launched"

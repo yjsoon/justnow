@@ -147,7 +147,13 @@ The helper still calls `pkill`, replaces the app using `trash` and a copy, and a
 
 Use a client you trust. `search_screen_history` and `read_capture_text` return recognized text as stored, which can include sensitive words that were on screen, and the client may send tool results to its model or keep them. The server does not redact text. Its exclusions are file-level: it never returns images, file paths, or database files.
 
-- `search_screen_history` searches recognized text, newest first, and returns at most 20 capture ids, times, display names, and snippets. Pass `since`, an ISO-8601 time with a zone, to search only captures at or after it. Punctuation between words is ignored, and a query of only punctuation, such as `->`, is matched as written.
+That text is also whatever was on screen, including pages and messages written by other people, so it can carry instructions aimed at an agent. The tool descriptions tell the client to treat it as untrusted content; be careful connecting the server to an agent that can act on its own.
+
+The server returns text only for captures that `frames.sqlite` still holds. JustNow deletes a capture and its text in two steps, and after a failed removal or a crash between them it hides the leftover text only by checking its timeline, so the server joins every text read to `frames.sqlite`. Recent moments that JustNow holds only in memory have no stored text and are not searched.
+
+Each read is cut off after 1.5 seconds with an error that asks for a narrower search. After Clear History, JustNow waits two seconds for readers before it rewrites a database to scrub the deleted text, and a longer read would leave that text on disk.
+
+- `search_screen_history` searches recognized text and returns at most 20 capture ids, times, display names, and snippets. Each match carries `capturedAt` and `lastSeenAt`, the last time JustNow noted that capture on screen when it indexed the text. Matches are ordered by `lastSeenAt`, newest first, and `since`, an ISO-8601 time with a zone, keeps only captures last seen at or after it. Punctuation between words is ignored, and a query of only punctuation, such as `->`, is matched as written.
 - `list_recent_captures` lists at most 50 stored captures as id, time, display name, file size, and the time range each was on screen.
 - `read_capture_text` returns the recognized text of one capture, up to 32,000 characters.
 - `get_app_status` reports recording on/off, Screen Recording permission, the exact capture status, and the app version. It reads `agent-status.json`, a no-content file JustNow writes in its storage directory when capture status changes. Recording is on while capture is active, starting, resuming, or restarting, and off when the JustNow process is not running. Values are unknown until a build that writes the file has run, and a `detail` sentence says so.
