@@ -3472,6 +3472,7 @@ private actor FrameRepositoryProbe: FrameRepository {
     }
 
     func scriptSaveUpserts(_ upserts: [TimelineEntry]) {
+        precondition(!upserts.isEmpty, "A scripted save reports its first upsert as the saved entry, so it needs one")
         var effects = FrameRepositoryEffects.empty
         effects.timelineUpserts = upserts
         scriptedSaveEffects.append(effects)
