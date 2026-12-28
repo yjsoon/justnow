@@ -84,7 +84,7 @@ nonisolated private func textCacheUnicodeContains(
         sqlite3_result_int(context, 0)
         return
     }
-    let contains = String(cString: text).range(of: String(cString: token), options: .caseInsensitive) != nil
+    let contains = String(cString: text).range(of: prefilter.token, options: .caseInsensitive) != nil
     sqlite3_result_int(context, contains ? 1 : 0)
 }
 
