@@ -130,6 +130,7 @@ class JustNowMCPTests(unittest.TestCase):
         self.add("CODE", 3_000, "C++ compiler calls foo::bar()")
         self.add("SYMBOL", 4_000, "price → up")
         self.add("MARCH-2", 2_500, "Invoice due in March", last_seen_at=5_000)
+        self.add("KYOTO", 500, "東京都 planning")
 
         self.assertEqual(self.search("->"), ["ARROW"])
         self.assertEqual(self.search("pipeline ->"), ["ARROW"])
@@ -137,6 +138,10 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(self.search("c++"), ["CODE"])
         self.assertEqual(self.search("foo::bar"), ["CODE"])
         self.assertEqual(self.search("→"), ["SYMBOL"])
+        # Punctuation next to a word the index cannot split is ignored too.
+        self.assertEqual(self.search("京都 planning"), ["KYOTO"])
+        self.assertEqual(self.search("京都, planning"), ["KYOTO"])
+        self.assertEqual(self.search("「京都」 planning"), ["KYOTO"])
         self.assertIn("x -> y", self.call("search_screen_history", query="->")["matches"][0]["snippet"])
         # MARCH-2 was captured before SYMBOL and was last on screen after it.
         newest = self.call("search_screen_history", query="invoice")["matches"][0]

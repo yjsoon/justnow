@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,13 +119,15 @@ def search_screen_history(query=None, limit=10, since=None):
         values.append(query)
     for word in words:
         phrase = '"' + word.replace('"', '""') + '"*'
-        if word.isascii():
+        # The index drops the punctuation around a word, so the substring does as well.
+        bare = word.strip("".join(c for c in word if unicodedata.category(c)[0] in "PS"))
+        if bare.isascii():
             where.append(INDEX_MATCH)
             values.append(phrase)
         else:
             # The index does not split CJK text into words, so also accept a substring.
             where.append(f"(instr(frame_text.text, ?) > 0 OR {INDEX_MATCH})")
-            values += [word, phrase]
+            values += [bare, phrase]
     sql = (
         "SELECT frame_text.frame_id, capture.captured_at, frame_text.timestamp, "
         f"capture.display_name, frame_text.text FROM {STORED_TEXT} WHERE "
