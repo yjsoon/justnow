@@ -27,6 +27,7 @@ struct SearchBarView: View {
                 .foregroundStyle(.white.opacity(0.6))
 
             TextField("Search screen text...", text: Bindable(viewModel).searchQuery)
+                .accessibilityLabel("Search screen text")
                 .textFieldStyle(.plain)
                 .font(.system(size: 16))
                 .foregroundStyle(.white)
@@ -101,6 +102,8 @@ struct SearchBarView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(.white.opacity(0.12), in: Capsule())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Search time range: \(viewModel.searchTimeScope.label(using: viewModel.rewindHistoryOption))")
             }
             .buttonStyle(.plain)
         }
