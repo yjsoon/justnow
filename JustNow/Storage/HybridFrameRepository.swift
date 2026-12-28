@@ -182,8 +182,8 @@ actor HybridFrameRepository: FrameRepository {
         return mergedTimeline(durable: durable, resident: resident)
     }
 
-    /// Durable entries keep their ordering between opens, so the merge only
-    /// coalesces the resident overlay and re-sorts an almost sorted array.
+    /// Leases reuse the ordered cache. Fresh disk reads can arrive in a
+    /// different tie order, so they still use the full merge below.
     private func mergedTimeline(
         durable: DurableTimelineCache,
         resident: [TimelineEntry]
@@ -202,6 +202,53 @@ actor HybridFrameRepository: FrameRepository {
             guard let active = state.active, active.residency == .durableOnly else { continue }
             overlayCoalesce(active.entry)
         }
+        if durable.isOrdered, durable.indexBySpanID.count == durable.entries.count {
+            var updates: [Int: TimelineEntry] = [:]
+            var additions: [TimelineEntry] = []
+            for (id, value) in overlay {
+                if let index = durable.indexBySpanID[id] {
+                    if value.entry.span.startedAt != durable.entries[index].span.startedAt {
+                        return sortedMerge(durable: durable, overlay: overlay)
+                    }
+                    if value.sourcePriority > 0 { updates[index] = value.entry }
+                } else {
+                    additions.append(value.entry)
+                }
+            }
+            additions.sort(by: timelineOrder)
+            var result = durable.entries
+            // Reserve before writing through the shared array, including
+            // room for the common case of an entirely new tail.
+            if !additions.isEmpty { result.reserveCapacity(result.count + additions.count) }
+            for (index, entry) in updates { result[index] = entry }
+            guard let first = additions.first else { return result }
+            if let last = result.last, timelineOrder(first, last) {
+                // Merge backwards so unread durable rows are never overwritten.
+                var i = result.count
+                var j = additions.count
+                result.append(contentsOf: additions)
+                while j > 0 {
+                    if i > 0 && timelineOrder(additions[j - 1], result[i - 1]) {
+                        i -= 1
+                        result[i + j] = result[i]
+                    } else {
+                        j -= 1
+                        result[i + j] = additions[j]
+                    }
+                }
+            } else {
+                result.append(contentsOf: additions)
+            }
+            return result
+        }
+        return sortedMerge(durable: durable, overlay: overlay)
+    }
+
+    // With repeated durable IDs every occurrence must receive the winner.
+    private func sortedMerge(
+        durable: DurableTimelineCache,
+        overlay: [UUID: (entry: TimelineEntry, sourcePriority: Int)]
+    ) -> [TimelineEntry] {
         var merged = durable.entries.map { overlay[$0.span.id]?.entry ?? $0 }
         merged.append(contentsOf: overlay.values.lazy
             .filter { durable.indexBySpanID[$0.entry.span.id] == nil }
@@ -1209,6 +1256,7 @@ actor HybridFrameRepository: FrameRepository {
 /// Durable timeline rows with a span-ID index for in-place upserts.
 private nonisolated struct DurableTimelineCache: Sendable {
     private(set) var entries: [TimelineEntry]
+    private(set) var isOrdered = false
     private(set) var indexBySpanID: [UUID: Int]
 
     init(entries: [TimelineEntry]) {
@@ -1218,8 +1266,10 @@ private nonisolated struct DurableTimelineCache: Sendable {
 
     mutating func upsert(_ entry: TimelineEntry) {
         if let index = indexBySpanID[entry.span.id] {
+            if entries[index].span.startedAt != entry.span.startedAt { isOrdered = false }
             entries[index] = entry
         } else {
+            if let last = entries.last, last.span.startedAt >= entry.span.startedAt { isOrdered = false }
             indexBySpanID[entry.span.id] = entries.count
             entries.append(entry)
         }
@@ -1233,6 +1283,8 @@ private nonisolated struct DurableTimelineCache: Sendable {
 
     /// Re-indexes only when the order changed; between opens it rarely does.
     mutating func sort(by areInIncreasingOrder: (TimelineEntry, TimelineEntry) -> Bool) {
+        guard !isOrdered else { return }
+        isOrdered = true
         guard zip(entries, entries.dropFirst()).contains(where: { areInIncreasingOrder($1, $0) }) else { return }
         entries.sort(by: areInIncreasingOrder)
         indexBySpanID = Self.index(entries)

@@ -486,8 +486,8 @@ final class OverlayTimelineTests: XCTestCase {
     func testFramePresentationOrderKeepsFailedNewerLoadOverLateOlderRender() {
         var order = FramePresentationOrder()
         let first = order.nextRequest()
-        order.markPresented(first, isPreview: false)
-        XCTAssertTrue(order.accepts(first, isPreview: true), "A preview may replace its own fallback")
+        XCTAssertTrue(order.accept(first, isPreview: false))
+        XCTAssertTrue(order.accept(first, isPreview: true), "A preview may replace its own fallback")
         XCTAssertTrue(order.hasPresented(first), "A failed preview must keep the fallback it already drew")
         let second = order.nextRequest()
         let third = order.nextRequest()
@@ -495,10 +495,11 @@ final class OverlayTimelineTests: XCTestCase {
 
         // The third frame fails while the second is still rendering.
         order.markFailed(third)
-        XCTAssertFalse(order.accepts(second, isPreview: true))
-        XCTAssertFalse(order.accepts(second, isPreview: false))
-        XCTAssertFalse(order.accepts(third, isPreview: true))
-        XCTAssertTrue(order.accepts(order.nextRequest(), isPreview: true))
+        XCTAssertFalse(order.accept(second, isPreview: true))
+        XCTAssertFalse(order.accept(second, isPreview: false))
+        XCTAssertFalse(order.accept(third, isPreview: true))
+        let fourth = order.nextRequest()
+        XCTAssertTrue(order.accept(fourth, isPreview: true))
     }
 
     func testPresentedFrameIgnoresLateLoadWhileSearchShowsNoResults() async throws {

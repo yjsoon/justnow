@@ -66,11 +66,6 @@ nonisolated struct RetentionPolicy: Sendable, Equatable {
 
 @MainActor
 final class RetentionManager {
-    private struct SpacingBucket: Hashable {
-        let tierIndex: Int
-        let displayID: UUID?
-    }
-
     private var policy: RetentionPolicy
 
     init(policy: RetentionPolicy = .default24Hours) {
@@ -81,29 +76,67 @@ final class RetentionManager {
         self.policy = policy
     }
 
+    private func validClockAndTiers(_ now: Date) -> Bool {
+        now.timeIntervalSinceReferenceDate.isFinite && policy.tiers.allSatisfy {
+            $0.maxAge.isFinite && $0.maxAge >= 0 &&
+            $0.minimumSpacing.isFinite && $0.minimumSpacing >= 0 &&
+            now.addingTimeInterval(-$0.maxAge).timeIntervalSinceReferenceDate.isFinite
+        }
+    }
+
+    /// Reject the whole snapshot before ordering it. An explicit empty tier
+    /// list still expires valid rows, just as it does for direct frame plans.
+    func spansToPrune(entries: [TimelineEntry], currentTime: Date) -> Set<UUID>? {
+        guard validClockAndTiers(currentTime), entries.allSatisfy({
+            $0.frame.timestamp.timeIntervalSinceReferenceDate.isFinite &&
+            $0.span.startedAt.timeIntervalSinceReferenceDate.isFinite &&
+            $0.span.startedAt <= $0.span.observedThroughAt &&
+            currentTime.timeIntervalSince($0.span.observedThroughAt).isFinite
+        }) else { return nil }
+        let frames = entries.map { entry in
+            StoredFrame(
+                id: entry.id, timestamp: entry.span.observedThroughAt, hash: entry.frame.hash,
+                displayID: entry.span.displayID, displayName: entry.span.displayName
+            )
+        }.sorted { $0.timestamp < $1.timestamp }
+        return plan(frames, currentTime: currentTime)
+    }
+
     func framesToPrune(frames: [StoredFrame], currentTime: Date) -> Set<UUID> {
-        var toKeep = Set<UUID>()
-        var lastKeptTime: [SpacingBucket: Date] = [:]
+        guard validClockAndTiers(currentTime),
+              frames.indices.allSatisfy({ currentTime.timeIntervalSince(frames[$0].timestamp).isFinite }) else { return [] }
+        return plan(frames, currentTime: currentTime)
+    }
 
-        for frame in frames {
-            let age = currentTime.timeIntervalSince(frame.timestamp)
+    private func plan(_ frames: [StoredFrame], currentTime: Date) -> Set<UUID> {
+        var rejected: [UUID] = []
+        var retained: [UUID] = []
+        retained.reserveCapacity(frames.count)
+        var lastKeptTime = Array(repeating: [UUID?: Date](), count: policy.tiers.count)
 
+        for i in frames.indices {
+            let timestamp = frames[i].timestamp
+            let age = currentTime.timeIntervalSince(timestamp)
             guard let tierIndex = policy.tiers.firstIndex(where: { age <= $0.maxAge }) else {
+                rejected.append(frames[i].id)
                 continue
             }
 
             let tier = policy.tiers[tierIndex]
-            let bucket = SpacingBucket(tierIndex: tierIndex, displayID: frame.displayID)
-            let shouldKeep = lastKeptTime[bucket].map {
-                frame.timestamp.timeIntervalSince($0) >= tier.minimumSpacing
-            } ?? true
-            if shouldKeep {
-                toKeep.insert(frame.id)
-                lastKeptTime[bucket] = frame.timestamp
+            let display = frames[i].displayID
+            if let last = lastKeptTime[tierIndex][display],
+               timestamp.timeIntervalSince(last) < tier.minimumSpacing {
+                rejected.append(frames[i].id)
+            } else {
+                retained.append(frames[i].id)
+                lastKeptTime[tierIndex][display] = timestamp
             }
         }
 
-        let allIDs = Set(frames.map { $0.id })
-        return allIDs.subtracting(toKeep)
+        // A retained occurrence vetoes deletion of every occurrence of its ID.
+        guard !rejected.isEmpty else { return [] }
+        var candidates = Set(rejected)
+        candidates.subtract(retained)
+        return candidates
     }
 }

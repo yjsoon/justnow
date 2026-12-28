@@ -18,6 +18,7 @@ private struct ScaledFrameImageView: View {
 
 /// Orders frame loads so an older frame's render never replaces a newer
 /// load's result, including a newer load that failed.
+@MainActor
 struct FramePresentationOrder {
     private var requested = 0
     private var presented = 0
@@ -29,13 +30,15 @@ struct FramePresentationOrder {
     }
 
     /// A newer load wins; within one load, a preview may replace the fallback.
-    func accepts(_ sequence: Int, isPreview: Bool) -> Bool {
-        sequence > presented || (isPreview && sequence == presented && !presentedIsPreview)
-    }
-
-    mutating func markPresented(_ sequence: Int, isPreview: Bool) {
+    /// A cancelled fallback must stop. A preview already rendering can
+    /// still land during scrubbing until a newer result owns the view.
+    mutating func accept(_ sequence: Int, isPreview: Bool) -> Bool {
+        guard isPreview || !Task.isCancelled else { return false }
+        guard sequence > presented ||
+            (isPreview && sequence == presented && !presentedIsPreview) else { return false }
         presented = sequence
         presentedIsPreview = isPreview
+        return true
     }
 
     /// The failure state now owns the view, so nothing older or from the
@@ -199,16 +202,16 @@ struct FramePreviewView: View {
             // instead of holding. Cancelling drops a render that hasn't started.
             let previewTask = Task { @MainActor in
                 let preview = try await buffer.getPreviewImage(for: frame, fittingPixelSize: size)
-                if presentationOrder.accepts(sequence, isPreview: true) {
-                    present(preview, for: frame, sequence: sequence, isPreview: true)
+                if presentationOrder.accept(sequence, isPreview: true) {
+                    present(preview, for: frame)
                 }
             }
             // A late preview falls back to drawing the lazily decoded source.
             let fallbackTask = Task { @MainActor in
                 try await Task.sleep(for: fallbackDelay)
                 let source = try await buffer.getFullImage(for: frame)
-                guard !Task.isCancelled, presentationOrder.accepts(sequence, isPreview: false) else { return }
-                present(source, for: frame, sequence: sequence, isPreview: false)
+                guard presentationOrder.accept(sequence, isPreview: false) else { return }
+                present(source, for: frame)
                 fullImage = source
             }
             let result = await withTaskCancellationHandler {
@@ -231,8 +234,8 @@ struct FramePreviewView: View {
                     : nil
                 guard !Task.isCancelled else { return }
                 if let source {
-                    if presentationOrder.accepts(sequence, isPreview: false) {
-                        present(source, for: frame, sequence: sequence, isPreview: false)
+                    if presentationOrder.accept(sequence, isPreview: false) {
+                        present(source, for: frame)
                     }
                     if loadedFrameID == frame.id { fullImage = source }
                 } else if !presentationOrder.hasPresented(sequence) {
@@ -279,8 +282,7 @@ struct FramePreviewView: View {
         return source
     }
 
-    private func present(_ loadedImage: CGImage, for frame: StoredFrame, sequence: Int, isPreview: Bool) {
-        presentationOrder.markPresented(sequence, isPreview: isPreview)
+    private func present(_ loadedImage: CGImage, for frame: StoredFrame) {
         image = loadedImage
         if loadedFrameID != frame.id {
             fullImage = nil

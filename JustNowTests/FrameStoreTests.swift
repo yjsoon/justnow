@@ -321,6 +321,36 @@ final class FrameStoreTests: XCTestCase {
         XCTAssertFalse(FrameDatabaseError.unsupportedSchema(99).indicatesCorruption)
     }
 
+    func testFailedRetentionDeleteRollsBackEverySpanAndKeepsPayloads() async throws {
+        let store = try FrameStore(directory: directory)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try await store.beginCaptureSession(at: now)
+        for display in [UUID(), UUID()] {
+            _ = try await store.recordTestCapture(
+                makeImage(), timestamp: now, hash: 1, displayID: display, displayName: nil
+            )
+        }
+        let entries = await store.getTimelineEntries()
+        XCTAssertEqual(entries.count, 2)
+        // Physical deletion follows the span deletes in the same transaction.
+        try executeSQLite(
+            databaseURL: directory.appendingPathComponent("frames.sqlite"),
+            sql: "CREATE TRIGGER fail_retention BEFORE DELETE ON frames "
+                + "BEGIN SELECT RAISE(ABORT, 'synthetic retention failure'); END;"
+        )
+        do {
+            _ = try await store.pruneSpans(ids: Set(entries.map(\.id)))
+            XCTFail("Expected retention transaction failure")
+        } catch FrameStoreError.database(let message) {
+            XCTAssertTrue(message.contains("synthetic retention failure"))
+        }
+        let surviving = await store.getTimelineEntries()
+        XCTAssertEqual(surviving, entries)
+        for entry in entries {
+            _ = try await store.loadFullImage(id: entry.frame.id)
+        }
+    }
+
     func testPruningFinalSpanRemovesOnlyUnreferencedClosedSessions() async throws {
         let store = try FrameStore(directory: directory)
         let expired = try await store.beginCaptureSession(at: Date(timeIntervalSince1970: 1_000))
