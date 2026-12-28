@@ -162,18 +162,21 @@ nonisolated func adjacentTimelineSelection(
 ) -> TimelineSelection? {
     var best: TimelineSelection?
 
-    for (index, entry) in entries.enumerated() where entry.span.id != excludingSpanID {
-        let endpoints = [entry.span.startedAt, entry.span.observedThroughAt]
-        let candidateTimestamp: Date?
+    for index in entries.indices where entries[index].span.id != excludingSpanID {
+        let span = entries[index].span
+        let earlier = min(span.startedAt, span.observedThroughAt)
+        let later = max(span.startedAt, span.observedThroughAt)
+        let candidateTimestamp: Date
         if rewinding {
-            candidateTimestamp = endpoints.filter { $0 < timestamp }.max()
+            guard earlier < timestamp else { continue }
+            candidateTimestamp = later < timestamp ? later : earlier
         } else {
-            candidateTimestamp = endpoints.filter { $0 > timestamp }.min()
+            guard later > timestamp else { continue }
+            candidateTimestamp = earlier > timestamp ? earlier : later
         }
-        guard let candidateTimestamp else { continue }
 
         let candidate = TimelineSelection(
-            spanID: entry.span.id,
+            spanID: span.id,
             timestamp: candidateTimestamp,
             entryIndex: index
         )
@@ -202,7 +205,7 @@ nonisolated func preservingTimelineSelection(
     preferLatestWhenMissing: Bool
 ) -> TimelineSelection? {
     if let preferredSpanID,
-       let index = entries.firstIndex(where: { $0.span.id == preferredSpanID }) {
+       let index = entries.indices.first(where: { entries[$0].span.id == preferredSpanID }) {
         let span = entries[index].span
         return TimelineSelection(
             spanID: preferredSpanID,
@@ -237,16 +240,145 @@ nonisolated func timelinePrefetchProjectionKey(
     selectedSpanID: UUID?,
     radius: Int
 ) -> String {
-    guard let selectedSpanID,
-          let selectedIndex = entries.firstIndex(where: { $0.span.id == selectedSpanID }) else {
-        return "none|\(entries.count)"
+    let position = selectedSpanID.flatMap { id in
+        entries.indices.first { entries[$0].span.id == id }
     }
+    return timelinePrefetchProjectionKey(entries: entries, position: position, radius: radius)
+}
+
+private nonisolated func timelinePrefetchProjectionKey(
+    entries: [TimelineEntry],
+    position: Int?,
+    radius: Int
+) -> String {
+    guard let selectedIndex = position else { return "none|\(entries.count)" }
+    let selectedSpanID = entries[selectedIndex].span.id
     let lowerBound = max(0, selectedIndex - max(0, radius))
-    let upperBound = min(entries.count - 1, selectedIndex + max(0, radius))
+    let upperBound = selectedIndex + min(entries.count - 1 - selectedIndex, max(0, radius))
     let projection = entries[lowerBound...upperBound].map { entry in
         "\(entry.span.id.uuidString):\(entry.frame.id.uuidString)"
     }
     return "\(selectedSpanID.uuidString)|\(entries.count)|\(projection.joined(separator: ","))"
+}
+
+/// Replace the rows and their index together, including on array writeback.
+/// Slots store only positions. A collision never substitutes a partial ID.
+nonisolated struct IndexedTimeline {
+    let entries: [TimelineEntry]
+    private let slots: [Int32]
+    private let ordered: Bool
+    private static let probeLimit = 24
+
+    init(_ entries: [TimelineEntry]) {
+        self.entries = entries
+        guard entries.count >= 16, entries.count <= Int32.max else {
+            slots = []
+            ordered = false
+            return
+        }
+
+        var capacity = 32
+        while capacity < entries.count * 2 { capacity *= 2 }
+        var table = [Int32](repeating: -1, count: capacity)
+        var regular = true
+        for i in entries.indices {
+            let span = entries[i].span
+            if !span.startedAt.timeIntervalSinceReferenceDate.isFinite ||
+                !span.observedThroughAt.timeIntervalSinceReferenceDate.isFinite ||
+                span.startedAt > span.observedThroughAt ||
+                (i > 0 && entries[i - 1].span.observedThroughAt > span.startedAt) {
+                regular = false
+            }
+            var slot = span.id.hashValue & (capacity - 1)
+            for _ in 0..<Self.probeLimit {
+                let previous = Int(table[slot])
+                if previous < 0 {
+                    table[slot] = Int32(i)
+                    break
+                }
+                if entries[previous].span.id == span.id { break }
+                slot = (slot + 1) & (capacity - 1)
+            }
+        }
+        slots = table
+        ordered = regular
+    }
+
+    func position(of id: UUID?) -> Int? {
+        guard let id else { return nil }
+        if !slots.isEmpty {
+            var slot = id.hashValue & (slots.count - 1)
+            for _ in 0..<Self.probeLimit {
+                let i = Int(slots[slot])
+                guard i >= 0 else { return nil }
+                if entries[i].span.id == id { return i }
+                slot = (slot + 1) & (slots.count - 1)
+            }
+        }
+        return entries.indices.first { entries[$0].span.id == id }
+    }
+
+    // In non-overlapping histories the interleaved starts and ends are sorted.
+    // Upper bound selects the later row at a shared endpoint.
+    private func endpoint(_ i: Int) -> Date {
+        let span = entries[i / 2].span
+        return i.isMultiple(of: 2) ? span.startedAt : span.observedThroughAt
+    }
+
+    private func boundary(_ target: Date, includingEqual: Bool) -> Int {
+        var low = 0
+        var high = entries.count * 2
+        while low < high {
+            let mid = (low + high) / 2
+            let date = endpoint(mid)
+            if date < target || (includingEqual && date == target) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    func nearest(_ target: Date) -> TimelineSelection? {
+        guard ordered, target.timeIntervalSinceReferenceDate.isFinite else {
+            return resolveTimelineSelection(entries: entries, target: target)
+        }
+        let next = boundary(target, includingEqual: true)
+        if !next.isMultiple(of: 2) {
+            return selection(next / 2, at: target)
+        }
+        if next > 0 && (next == entries.count * 2 ||
+            target.timeIntervalSince(endpoint(next - 1)) <= endpoint(next).timeIntervalSince(target)) {
+            return selection(next / 2 - 1, at: endpoint(next - 1))
+        }
+        let date = endpoint(next)
+        return selection((boundary(date, includingEqual: true) - 1) / 2, at: date)
+    }
+
+    func adjacent(excluding id: UUID?, from time: Date, rewinding: Bool) -> TimelineSelection? {
+        guard ordered, time.timeIntervalSinceReferenceDate.isFinite else {
+            return adjacentTimelineSelection(in: entries, excludingSpanID: id, from: time, rewinding: rewinding)
+        }
+        var cursor = boundary(time, includingEqual: !rewinding)
+        if rewinding { cursor -= 1 }
+        while cursor >= 0 && cursor < entries.count * 2 {
+            let date = endpoint(cursor)
+            // For equal endpoints both directions prefer the later eligible row.
+            let last = rewinding ? cursor : boundary(date, includingEqual: true) - 1
+            var i = last
+            while i >= 0 && endpoint(i) == date {
+                if entries[i / 2].span.id != id { return selection(i / 2, at: date) }
+                i -= 1
+            }
+            cursor = rewinding ? i : last + 1
+        }
+        return nil
+    }
+
+    private func selection(_ index: Int, at date: Date) -> TimelineSelection {
+        TimelineSelection(spanID: entries[index].span.id, timestamp: date, entryIndex: index)
+    }
 }
 
 @Observable
@@ -268,7 +400,8 @@ class OverlayViewModel {
     private(set) var selectedTimestamp: Date
     private(set) var selectedSpanID: UUID?
     var presentedFrame: StoredFrame?
-    private(set) var timelineEntries: [TimelineEntry]
+    private var timeline: IndexedTimeline
+    var timelineEntries: [TimelineEntry] { timeline.entries }
     /// Static decoration for the active display snapshot. Scrubbing and search
     /// must not rebuild landmarks by scanning the entire timeline on each redraw.
     private(set) var timelineMarkers: [TimelineMarker] = []
@@ -294,7 +427,15 @@ class OverlayViewModel {
     var searchTimeScope: SearchTimeScope = .all
     /// A request to the native focus owner, not a mirror of first-responder state.
     private(set) var searchFocusRequest = 0
-    var searchResults: [TimelineEntry] = []
+    private var searchTimeline = IndexedTimeline([])
+    var searchResults: [TimelineEntry] {
+        get { searchTimeline.entries }
+        set { searchTimeline = IndexedTimeline(newValue) }
+    }
+
+    private var displayedTimeline: IndexedTimeline {
+        isShowingSearchResults ? searchTimeline : timeline
+    }
     var isSearchPending = false
     var isSearchInProgress = false
     var searchIndexStatus: SearchIndexStatus = .empty
@@ -374,11 +515,7 @@ class OverlayViewModel {
 
     var selectedIndex: Int {
         get {
-            guard let selectedSpanID,
-                  let index = displayedEntries.firstIndex(where: { $0.span.id == selectedSpanID }) else {
-                return 0
-            }
-            return index
+            displayedTimeline.position(of: selectedSpanID) ?? 0
         }
         set {
             guard let entry = displayedEntries[safe: newValue] else { return }
@@ -390,13 +527,13 @@ class OverlayViewModel {
     var selectedFramePrefetchKey: String {
         timelinePrefetchProjectionKey(
             entries: displayedEntries,
-            selectedSpanID: selectedSpanID,
+            position: displayedTimeline.position(of: selectedSpanID),
             radius: Self.fullImagePrefetchRadius
         )
     }
 
     var displayedEntries: [TimelineEntry] {
-        isShowingSearchResults ? searchResults : timelineEntries
+        displayedTimeline.entries
     }
 
     private var isShowingSearchResults: Bool {
@@ -417,8 +554,8 @@ class OverlayViewModel {
     }
 
     var currentEntry: TimelineEntry? {
-        guard let selectedSpanID else { return nil }
-        return displayedEntries.first { $0.span.id == selectedSpanID }
+        guard let index = displayedTimeline.position(of: selectedSpanID) else { return nil }
+        return displayedEntries[index]
     }
 
     var currentFrame: StoredFrame? {
@@ -458,7 +595,7 @@ class OverlayViewModel {
         onDismiss: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void
     ) {
-        self.timelineEntries = timelineEntries
+        self.timeline = IndexedTimeline(timelineEntries)
         self.leasedTimelineEntries = leasedTimelineEntries ?? frameBuffer.getTimelineEntries()
         self.frameBuffer = frameBuffer
         self.recentTimelineWindow = recentTimelineWindow
@@ -667,7 +804,7 @@ class OverlayViewModel {
         withTransaction(transaction) {
             clearSearch()
             activeDisplay = display
-            timelineEntries = newEntries
+            timeline = IndexedTimeline(newEntries)
             timelineReferenceDate = clampedTimelineReferenceDate(
                 requested: semanticReferenceDate,
                 entries: newEntries
@@ -719,9 +856,8 @@ class OverlayViewModel {
         // second at a time can repeatedly resolve to the same real endpoint
         // and appear to stop. Entry navigation always makes visible progress
         // when an older or newer item exists.
-        guard let selection = adjacentTimelineSelection(
-                  in: displayedEntries,
-                  excludingSpanID: selectedSpanID,
+        guard let selection = displayedTimeline.adjacent(
+                  excluding: selectedSpanID,
                   from: selectedTimestamp,
                   rewinding: delta > 0
               ) else { return }
@@ -1133,7 +1269,7 @@ class OverlayViewModel {
     }
 
     func setSelectedTimestamp(_ timestamp: Date) {
-        guard let selection = resolveTimelineSelection(entries: displayedEntries, target: timestamp) else {
+        guard let selection = displayedTimeline.nearest(timestamp) else {
             selectedSpanID = nil
             selectedTimestamp = timelineReferenceDate
             return
@@ -1143,10 +1279,11 @@ class OverlayViewModel {
     }
 
     private func select(spanID: UUID, timestamp: Date) {
-        guard let entry = displayedEntries.first(where: { $0.span.id == spanID }) else {
+        guard let index = displayedTimeline.position(of: spanID) else {
             setSelectedTimestamp(timestamp)
             return
         }
+        let entry = displayedEntries[index]
         selectedSpanID = spanID
         selectedTimestamp = min(max(timestamp, entry.span.startedAt), entry.span.observedThroughAt)
     }
@@ -1186,8 +1323,7 @@ class OverlayViewModel {
         // first request is pending. Preserve the authoritative selection so a
         // matching logical span can be restored when results arrive.
         guard displayedFrameCount > 0 else { return false }
-        if let selectedSpanID,
-           displayedEntries.contains(where: { $0.span.id == selectedSpanID }) {
+        if displayedTimeline.position(of: selectedSpanID) != nil {
             return true
         }
         setSelectedTimestamp(selectedTimestamp)
