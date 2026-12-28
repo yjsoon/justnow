@@ -4,6 +4,16 @@ All notable changes to JustNow will be documented in this file.
 
 ## [Unreleased]
 
+## [1.5.12] - 2026-12-28
+
+### Changed
+- Lead the Screen Recording guide and alert with the + button. On macOS 27.3 a new install may not appear in the Screen & System Audio Recording list by itself, and dragging it in is unreliable, so the guide now says to click +, select JustNow and click Add, or just turn it on if it is already listed. The drag row is gone and the alert is shorter.
+- Do less work with a long history. Stepping through rewind or search results now finds the selected moment directly instead of scanning the whole list, and saving a new moment adds it to the timeline in place instead of rebuilding it.
+- Label the rewind search field and its time range for accessibility tools, and mark the active display as selected. The time range is now one named button instead of two unnamed controls.
+
+### Fixed
+- Never delete history when a saved time or the retention setting is invalid. JustNow now skips that clean-up pass instead of acting on bad dates.
+
 ## [1.5.11] - 2026-12-25
 
 ### Changed
