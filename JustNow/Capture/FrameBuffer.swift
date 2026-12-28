@@ -1748,6 +1748,41 @@ class FrameBuffer {
         }
     }
 
+#if DEBUG
+    /// Whether the timeline projections equal what a full re-sort and rebuild
+    /// of the current entries would produce. The expected values are derived
+    /// here, not through the rebuild functions, so the check cannot change
+    /// the state it inspects.
+    func timelineProjectionMatchesFullRebuildForTesting() -> Bool {
+        let ordered = timelineEntries.sorted {
+            if $0.span.observedThroughAt != $1.span.observedThroughAt {
+                return $0.span.observedThroughAt < $1.span.observedThroughAt
+            }
+            return persistedOrderPrecedes($0, $1)
+        }
+        var lookup: [UUID: StoredFrame] = [:]
+        for entry in ordered {
+            lookup[entry.frame.id] = Self.browsingFrame(from: entry)
+        }
+        let startOrdered = timelineEntries.sorted(by: timelineEntryPrecedes)
+        var baselines: [CaptureDisplayKey: AcceptedCaptureObservation] = [:]
+        for entry in startOrdered {
+            let key = CaptureDisplayKey(entry.span.displayID)
+            let timestamp = entry.span.observedThroughAt
+            guard timestamp >= (baselines[key]?.timestamp ?? .distantPast) else { continue }
+            baselines[key] = AcceptedCaptureObservation(hash: entry.frame.hash, timestamp: timestamp)
+        }
+        let baselinesMatch = baselines.count == timelineObservations.count && baselines.allSatisfy { key, value in
+            timelineObservations[key]?.hash == value.hash && timelineObservations[key]?.timestamp == value.timestamp
+        }
+        return timelineEntries == startOrdered
+            && frames == ordered.map(Self.browsingFrame(from:))
+            && frameLookup == lookup
+            && browsingSpanIDs == ordered.map(\.span.id)
+            && baselinesMatch
+    }
+#endif
+
     private func sortTimelineEntries() {
         timelineEntries.sort(by: timelineEntryPrecedes)
     }
