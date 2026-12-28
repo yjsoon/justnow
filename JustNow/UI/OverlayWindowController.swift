@@ -489,15 +489,8 @@ class OverlayWindowController: NSObject {
 
     private func presentSaveQualityInfoAlert() {
         let alert = NSAlert()
-        alert.messageText = "About JustNow saves"
-        alert.informativeText = """
-        JustNow saves screenshots from its rewind history rather than re-capturing the screen, so saves aren't pixel-identical to ⇧⌘3:
-
-        • Format: JPEG (the same compression JustNow uses for the rewind history).
-        • Resolution: full pixel density when plugged in. Halved when capturing on battery or in Low Power Mode for performance.
-
-        You can adjust these in Settings.
-        """
+        alert.messageText = "Screenshots come from rewind history"
+        alert.informativeText = "They're saved as JPEGs, at half resolution while JustNow saves power."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Got it")
         NSApp.activate(ignoringOtherApps: true)

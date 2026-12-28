@@ -504,6 +504,21 @@ actor HybridFrameRepository: FrameRepository {
         return image
     }
 
+    func loadPreviewSourceImage(id: UUID) async throws -> CGImage {
+        let data: Data
+        if let resident = await ring.data(frameID: id) {
+            volatilePayloadResolutions += 1
+            data = resident
+        } else {
+            data = try await disk.encodedPayload(id: id)
+            durablePayloadResolutions += 1
+        }
+        guard let image = ImageEncoder.previewSourceImage(from: data) else {
+            throw FrameStoreError.imageDecodingFailed
+        }
+        return image
+    }
+
     func loadThumbnail(id: UUID) async -> CGImage? {
         if let data = await ring.data(frameID: id) {
             volatilePayloadResolutions += 1

@@ -69,6 +69,21 @@ nonisolated private func textCacheUnicodeContains(
         sqlite3_result_int(context, 0)
         return
     }
+    // The token is constant for a statement, so SQLite keeps its prefilter
+    // as auxiliary data for every row.
+    let prefilter: UnicodeContainsPrefilter
+    if let cached = sqlite3_get_auxdata(context, 1) {
+        prefilter = Unmanaged<UnicodeContainsPrefilter>.fromOpaque(cached).takeUnretainedValue()
+    } else {
+        prefilter = UnicodeContainsPrefilter(token: String(cString: token))
+        sqlite3_set_auxdata(context, 1, Unmanaged.passRetained(prefilter).toOpaque()) {
+            Unmanaged<UnicodeContainsPrefilter>.fromOpaque($0!).release()
+        }
+    }
+    guard prefilter.mayMatch(text) else {
+        sqlite3_result_int(context, 0)
+        return
+    }
     let contains = String(cString: text).range(of: String(cString: token), options: .caseInsensitive) != nil
     sqlite3_result_int(context, contains ? 1 : 0)
 }
@@ -88,10 +103,44 @@ actor TextCache {
     /// Monotonic uptime of the last reconnect attempt (wall-clock Date could
     /// roll back and suppress retries for hours).
     private var lastReconnectAttempt: TimeInterval?
+    /// FTS rowid → frame ID, so a search reads only the FTS index. Reading
+    /// each hit's `frame_id` column instead loads the page holding its OCR
+    /// text, which dominated search time. Entries are recorded after their
+    /// write commits; a hit missing from the map is read from SQLite instead.
+    private var frameIDsByFTSRowID: [Int64: UUID] = [:]
+    private var ftsRowIDsByFrameID: [UUID: Int64] = [:]
+    /// `PRAGMA data_version` when the map was loaded. It changes only when
+    /// another connection commits, which can move rowids under the map.
+    private var ftsMapDataVersion: Int64?
+    /// The Faster search setting: whether this store should keep the prefix
+    /// index (`frame_text_prefix_fts`). `hasPrefixIndex` is false when the
+    /// setting is off or SQLite cannot create the table.
+    private var usesPrefixIndex: Bool
+    private var hasPrefixIndex = false
+    private var prefixIndexBuild: Task<Void, Never>?
+    /// A failed verification or a broken index is retried on the next
+    /// launch, or when the setting is turned on again, not in a loop.
+    private var prefixIndexUnavailable = false
+    /// Whether this connection has checked the index against
+    /// `frame_text_fts` since it opened. A persisted `complete` is not
+    /// trusted until then: an older version's FTS repair renumbers rows
+    /// without firing any trigger.
+    private var prefixIndexValidated = false
 
     #if DEBUG
     private var queryProgressHookForTesting: (@Sendable () -> Void)?
+    private var beforeSearchSnapshotHookForTesting: (() -> Void)?
+
+    /// Runs once, after the search's data_version check and before its
+    /// read snapshot, so a test can commit from another connection there.
+    func setBeforeSearchSnapshotHookForTesting(_ hook: (@Sendable () -> Void)?) {
+        beforeSearchSnapshotHookForTesting = hook
+    }
     private var substringSearchCount = 0
+    private var ftsRowIDMissCount = 0
+    private var prefixIndexSearchCount = 0
+    private var lastPrefixIndexLaunchCheckMilliseconds: Double?
+    private var prefixIndexBatchLimit: Int?
 
     func setQueryProgressHookForTesting(_ hook: (@Sendable () -> Void)?) {
         queryProgressHookForTesting = hook
@@ -100,9 +149,47 @@ actor TextCache {
     func substringSearchCountForTesting() -> Int {
         substringSearchCount
     }
+
+    func ftsRowIDMissCountForTesting() -> Int {
+        ftsRowIDMissCount
+    }
+
+    func prefixIndexSearchCountForTesting() -> Int {
+        prefixIndexSearchCount
+    }
+
+    /// Runs or awaits background builds until the prefix index is verified,
+    /// a build fails verification, or three attempts pass.
+    func waitForPrefixIndexForTesting() async -> Bool {
+        for _ in 0..<3 {
+            startPrefixIndexBuildIfNeeded()
+            await prefixIndexBuild?.value
+            if prefixIndexValidated, (try? readPrefixIndexState())??.complete == true { return true }
+        }
+        return false
+    }
+
+    /// Stops builds after this many more batches, as a kill would.
+    func setPrefixIndexBatchLimitForTesting(_ limit: Int?) {
+        prefixIndexBatchLimit = limit
+    }
+
+    func lastPrefixIndexLaunchCheckMillisecondsForTesting() -> Double? {
+        lastPrefixIndexLaunchCheckMilliseconds
+    }
     #endif
 
     private static let inClauseChunkSize = 400
+    /// Contentless FTS5 copy of `frame_text_fts` with 1- and 2-character
+    /// prefix doclists, so the first keystrokes of a search do not merge
+    /// every term that starts with them. It shares `frame_text_fts` rowids,
+    /// so the rowid map resolves its hits. It is built in the background and
+    /// searches use `frame_text_fts` until it is complete and verified.
+    /// `frame_text_prefix_state.built_through` is the last `frame_text_fts`
+    /// rowid copied: -1 discards and rebuilds, `prefixIndexCopied` means every
+    /// row is copied, and `complete` means the copy passed verification.
+    private static let prefixIndexCopied = Int64.max
+    private static let prefixIndexBatchSize: Int32 = 500
     /// Minimum spacing between lazy reconnect attempts so a persistently
     /// broken store does not retry on every search (including searches
     /// re-triggered by index-status polling).
@@ -111,19 +198,23 @@ actor TextCache {
 
     /// `directory` is injectable so tests can run against a temporary
     /// location instead of the live Application Support store.
-    init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil) {
+    /// `usesPrefixIndex: false` drops the prefix index and its triggers from
+    /// an existing store and reclaims their space.
+    init(directory: URL? = nil, clearHook: TextCacheClearHook? = nil, usesPrefixIndex: Bool = false) {
         let appDir = directory ?? PrivateStorageProtection.defaultStorageDirectory
         self.databaseURL = appDir.appendingPathComponent("text_cache.sqlite")
         self.legacyCacheURL = appDir.appendingPathComponent("text_cache.json")
         self.clearHook = clearHook
+        self.usesPrefixIndex = usesPrefixIndex
 
         do {
-            let connection = try Self.openStore(at: databaseURL)
+            let connection = try Self.openStore(at: databaseURL, usesPrefixIndex: usesPrefixIndex)
             db = connection
+            hasPrefixIndex = usesPrefixIndex && Self.prefixIndexExists(on: connection)
             Self.logger.info("Text cache ready with \(Self.countRows(in: connection)) entries")
 
-            Task { [weak self] in
-                await self?.migrateLegacyCacheIfNeeded()
+            Task(priority: .utility) { [weak self] in
+                await self?.finishOpening()
             }
         } catch {
             // Init failure must not crash or block capture startup: the actor
@@ -158,7 +249,9 @@ actor TextCache {
     /// Cache extracted text for a frame
     func setText(_ text: String, for frameID: UUID, timestamp: Date = Date()) {
         do {
-            try withTransaction {
+            var ftsRowID: Int64 = 0
+            try withDataTransaction {
+                let prefixState = try readPrefixIndexState()
                 // `frame_id` is unindexed in the FTS table, so deleting an
                 // absent entry scans the entire index. The primary table is
                 // authoritative: startup repair removes FTS drift, and all
@@ -197,6 +290,7 @@ actor TextCache {
                     }
                 }
 
+                let priorRowIDs = hadPriorText && prefixState != nil ? try ftsRowIDs(for: [frameID]) : []
                 if hadPriorText {
                     try withPreparedStatement("DELETE FROM frame_text_fts WHERE frame_id = ?;") { deleteFTS in
                         guard bindFrameID(frameID, to: deleteFTS),
@@ -212,8 +306,24 @@ actor TextCache {
                           sqlite3_step(insertFTS) == SQLITE_DONE else {
                         throw sqliteError(message: "Failed to insert FTS row")
                     }
+                    ftsRowID = sqlite3_last_insert_rowid(db)
+                }
+
+                if var prefixState {
+                    let removed = priorRowIDs.filter { prefixState.covers($0.rowID) }
+                    try deletePrefixIndexRows(removed.map(\.rowID))
+                    for row in removed {
+                        prefixState.fingerprint &-= Self.prefixRowDigest(row.rowID, frameKey: row.frameKey.utf8)
+                    }
+                    if prefixState.covers(ftsRowID) {
+                        try insertPrefixIndexRow(ftsRowID, text: text)
+                        prefixState.fingerprint &+= Self.prefixRowDigest(ftsRowID, frameKey: frameID.uuidString.utf8)
+                    }
+                    // Undoes the staleness trigger fired by this write.
+                    try writePrefixIndexState(prefixState)
                 }
             }
+            recordFTSRow(ftsRowID, for: frameID)
         } catch {
             Self.logger.error("Failed to cache OCR text: \(error.localizedDescription)")
         }
@@ -223,24 +333,33 @@ actor TextCache {
     /// re-running OCR or rewriting its FTS content.
     func updateTimestamp(for frameID: UUID, timestamp: Date) {
         guard hasCachedRecord(for: frameID) else { return }
+        updateTimestamps([frameID: timestamp])
+    }
+
+    /// Advances search recency for many assets in one transaction, as launch
+    /// does for every durable frame. Rows that are missing or already at least
+    /// as recent are left untouched, so a launch that observed nothing new
+    /// writes no pages.
+    func updateTimestamps(_ timestamps: [UUID: Date]) {
+        guard !timestamps.isEmpty else { return }
         do {
             try withTransaction {
                 try withPreparedStatement(
-                    "UPDATE frame_text SET timestamp = MAX(timestamp, ?) WHERE frame_id = ?;"
-                ) { statement in
-                    guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
-                          bindFrameID(frameID, to: statement, index: 2),
-                          sqlite3_step(statement) == SQLITE_DONE else {
-                        throw sqliteError(message: "Failed to update OCR text timestamp")
-                    }
-                }
-                try withPreparedStatement(
-                    "UPDATE frame_search_layout SET updated_at = MAX(updated_at, ?) WHERE frame_id = ?;"
-                ) { statement in
-                    guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
-                          bindFrameID(frameID, to: statement, index: 2),
-                          sqlite3_step(statement) == SQLITE_DONE else {
-                        throw sqliteError(message: "Failed to update search-layout timestamp")
+                    "UPDATE frame_text SET timestamp = ?1 WHERE frame_id = ?2 AND timestamp < ?1;"
+                ) { textUpdate in
+                    try withPreparedStatement(
+                        "UPDATE frame_search_layout SET updated_at = ?1 WHERE frame_id = ?2 AND updated_at < ?1;"
+                    ) { layoutUpdate in
+                        for (frameID, timestamp) in timestamps {
+                            for statement in [textUpdate, layoutUpdate] {
+                                reset(statement)
+                                guard bindDouble(timestamp.timeIntervalSince1970, to: statement, index: 1),
+                                      bindFrameID(frameID, to: statement, index: 2),
+                                      sqlite3_step(statement) == SQLITE_DONE else {
+                                    throw sqliteError(message: "Failed to update OCR cache timestamp")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -334,28 +453,46 @@ actor TextCache {
                 .contains { !$0.isEmpty && !$0.allSatisfy(\.isASCII) }
     }
 
-    /// Search indexed OCR text and return matching frame IDs ordered by recency.
+    /// Search indexed OCR text and return every matching frame ID, unordered:
+    /// callers project matches onto their own timeline order and scope.
+    /// `since` keeps only frames whose cached recency is at or after it.
     /// Throws when the store is unavailable or a query fails; a genuine empty
     /// match is a successful empty result, never an error.
-    func searchFrameIDs(matching query: String, limit: Int, since: Date? = nil) async throws -> [UUID] {
-        guard limit > 0, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    func searchFrameIDs(matching query: String, since: Date? = nil) async throws -> Set<UUID> {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
         }
         try Task.checkCancellation()
-
-        let safeLimit = Int32(clamping: limit)
-        let sinceEpoch = since?.timeIntervalSince1970
 
         let matchQuery = ftsQuery(from: query)
         let originalTokens = query
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
-        let literalTokens = originalTokens.filter { !$0.allSatisfy(\.isASCII) }
+        // A repeated token adds nothing to the AND but would build another
+        // prefilter (512 KB mask table) for the statement. Compare bytes, not
+        // String equality, so canonically equivalent spellings stay separate.
+        var seenLiteralTokens = Set<[UInt8]>()
+        let literalTokens = originalTokens.filter {
+            !$0.allSatisfy(\.isASCII) && seenLiteralTokens.insert(Array($0.utf8)).inserted
+        }
         let asciiMatchQuery = ftsQuery(from: originalTokens.filter { $0.allSatisfy(\.isASCII) }.joined(separator: " "))
 
         try reconnectIfNeeded()
         guard db != nil else {
             throw sqliteError(message: "Text cache database is unavailable")
+        }
+        if ftsMapDataVersion == nil {
+            // A search can run before the background open has loaded the
+            // map. Hits resolve through the map only once it is loaded, so
+            // load it now rather than look up every hit in SQLite.
+            loadFTSFrameIDs()
+        } else if let mapVersion = ftsMapDataVersion, (try? dataVersion()) != mapVersion {
+            // Another connection committed since the map was loaded. It may
+            // also have renumbered rows under the index, so searches use
+            // `frame_text_fts` until the index is checked again.
+            loadFTSFrameIDs()
+            prefixIndexValidated = false
+            startPrefixIndexBuildIfNeeded()
         }
 
         #if DEBUG
@@ -372,8 +509,7 @@ actor TextCache {
                         includesSubstringFallback: Self.requiresTextScan(query),
                         literalTokens: literalTokens,
                         asciiMatchQuery: asciiMatchQuery,
-                        limit: safeLimit,
-                        sinceEpoch: sinceEpoch
+                        sinceEpoch: since?.timeIntervalSince1970
                     )
                 }
             }, onCancel: {
@@ -407,15 +543,25 @@ actor TextCache {
     /// Clear all cached text
     func clear() throws {
         try clearHook?()
-        try withTransaction {
+        try withDataTransaction {
             try execute("DELETE FROM frame_search_layout;")
             try execute("DELETE FROM frame_text_fts;")
             // FTS5 deletes only add tombstones; the old index segments keep
             // every token until the index is rebuilt.
             try execute("INSERT INTO frame_text_fts(frame_text_fts) VALUES('rebuild');")
             try execute("DELETE FROM frame_text;")
+            if hasPrefixIndex {
+                try execute("INSERT INTO frame_text_prefix_fts(frame_text_prefix_fts) VALUES('delete-all');")
+                try writePrefixIndexState(PrefixIndexState(builtThrough: Self.prefixIndexCopied, complete: true, fingerprint: 0))
+            }
         }
-        let remainingRows = try ["frame_search_layout", "frame_text_fts", "frame_text"].reduce(0) {
+        // An emptied index matches the emptied FTS table.
+        prefixIndexValidated = hasPrefixIndex
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
+        let clearedTables = ["frame_search_layout", "frame_text_fts", "frame_text"]
+            + (hasPrefixIndex ? ["frame_text_prefix_fts"] : [])
+        let remainingRows = try clearedTables.reduce(0) {
             partialResult, table in
             try partialResult + withPreparedStatement("SELECT COUNT(*) FROM \(table);") { statement in
                 guard sqlite3_step(statement) == SQLITE_ROW else {
@@ -496,11 +642,12 @@ actor TextCache {
         }
         reconnectAttemptCount += 1
         lastReconnectAttempt = ProcessInfo.processInfo.systemUptime
-        let connection = try Self.openStore(at: databaseURL)
+        let connection = try Self.openStore(at: databaseURL, usesPrefixIndex: usesPrefixIndex)
         db = connection
+        hasPrefixIndex = usesPrefixIndex && Self.prefixIndexExists(on: connection)
         Self.logger.info("Text cache reconnected with \(Self.countRows(in: connection)) entries")
-        Task { [weak self] in
-            await self?.migrateLegacyCacheIfNeeded()
+        Task(priority: .utility) { [weak self] in
+            await self?.finishOpening()
         }
     }
 
@@ -511,7 +658,7 @@ actor TextCache {
     /// (including a file blocking the cache directory). On any failure the
     /// provisional handle is closed so no connection leaks and the caller
     /// is left with db == nil.
-    private static func openStore(at databaseURL: URL) throws -> OpaquePointer {
+    private static func openStore(at databaseURL: URL, usesPrefixIndex: Bool) throws -> OpaquePointer {
         let appDir = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: appDir,
@@ -528,6 +675,21 @@ actor TextCache {
                 throw sqliteError(message: "Failed to register Unicode text search", on: connection)
             }
             try createSchema(on: connection)
+            // A partial index, such as triggers without their state table,
+            // would fail every frame_text write; remove it before anything runs.
+            let prefixObjects = prefixSchemaObjectCount(on: connection)
+            // A state table from before fingerprints cannot be validated.
+            let stateLacksFingerprint = prefixObjects > 0 && !((try? hasRows(
+                "SELECT 1 FROM pragma_table_info('frame_text_prefix_state') WHERE name = 'fingerprint';",
+                on: connection
+            )) ?? false)
+            if prefixObjects > 0, prefixObjects < prefixSchemaNames.count || stateLacksFingerprint {
+                logger.error("Removing incomplete prefix search index (\(prefixObjects) of \(prefixSchemaNames.count) objects)")
+                dropPrefixSchema(on: connection)
+            }
+            if usesPrefixIndex {
+                createPrefixIndexIfPossible(on: connection)
+            }
             try repairIndexIfNeeded(on: connection)
         } catch {
             sqlite3_close(connection)
@@ -645,8 +807,20 @@ actor TextCache {
         guard primaryCount != ftsCount || missingFromFTS || staleInFTS || staleTextInFTS else { return }
 
         Self.logger.info("Repairing FTS index (primary=\(primaryCount), fts=\(ftsCount))")
-        try execute("DELETE FROM frame_text_fts;", on: db)
-        try execute("INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;", on: db)
+        try execute("BEGIN IMMEDIATE;", on: db)
+        do {
+            try execute("DELETE FROM frame_text_fts;", on: db)
+            try execute("INSERT INTO frame_text_fts(frame_id, text) SELECT frame_id, text FROM frame_text;", on: db)
+            if prefixIndexExists(on: db) {
+                // Repair renumbers frame_text_fts rows, so the prefix copy is
+                // void; voiding in the same transaction survives a kill.
+                try execute("UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;", on: db)
+            }
+            try execute("COMMIT;", on: db)
+        } catch {
+            try? execute("ROLLBACK;", on: db)
+            throw error
+        }
     }
 
     private static func hasRows(_ sql: String, on db: OpaquePointer) throws -> Bool {
@@ -683,7 +857,7 @@ actor TextCache {
         }
 
         let migrationTimestamp = Date.distantPast.timeIntervalSince1970
-        try withTransaction {
+        try withDataTransaction {
             try withPreparedStatement(
                 """
                 INSERT INTO frame_text (frame_id, timestamp, text)
@@ -713,6 +887,12 @@ actor TextCache {
                 }
             }
         }
+        // Rebuilt by the caller's next loadFTSFrameIDs() or by search misses.
+        // Drop the version too: a search may already have loaded an empty
+        // map, and this connection's writes do not bump PRAGMA data_version.
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
+        ftsMapDataVersion = nil
 
         Self.logger.info("Migrated \(legacy.count) legacy OCR cache entries into SQLite")
     }
@@ -722,7 +902,9 @@ actor TextCache {
 
         for chunk in chunked(frameIDs, size: Self.inClauseChunkSize) {
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            try withTransaction {
+            try withDataTransaction {
+                let prefixState = try readPrefixIndexState()
+                let prefixRowIDs = prefixState == nil ? [] : try ftsRowIDs(for: chunk)
                 let deletePrimarySQL = "DELETE FROM frame_text WHERE frame_id IN (\(placeholders));"
                 let deleteFTSSQL = "DELETE FROM frame_text_fts WHERE frame_id IN (\(placeholders));"
                 let deleteLayoutSQL = "DELETE FROM frame_search_layout WHERE frame_id IN (\(placeholders));"
@@ -750,6 +932,599 @@ actor TextCache {
                         throw sqliteError(message: "Failed deleting search layout rows")
                     }
                 }
+                if var prefixState {
+                    let removed = prefixRowIDs.filter { prefixState.covers($0.rowID) }
+                    try deletePrefixIndexRows(removed.map(\.rowID))
+                    for row in removed {
+                        prefixState.fingerprint &-= Self.prefixRowDigest(row.rowID, frameKey: row.frameKey.utf8)
+                    }
+                    try writePrefixIndexState(prefixState)
+                }
+            }
+            forgetFTSRows(for: chunk)
+        }
+    }
+
+    // MARK: - Prefix index
+
+    private struct PrefixIndexState {
+        var builtThrough: Int64
+        var complete: Bool
+        /// Wrapping sum of `prefixRowDigest` over the rows in the index, so
+        /// a launch can tell whether they still map to the same frames.
+        var fingerprint: Int64
+
+        /// Whether a row with this `frame_text_fts` rowid belongs in the
+        /// index now; later rows are left to the background copy.
+        func covers(_ rowID: Int64) -> Bool {
+            builtThrough >= 0 && rowID <= builtThrough
+        }
+    }
+
+    /// Creates the index, its state row and the `frame_text` triggers in one
+    /// transaction, or nothing when this SQLite lacks contentless deletes.
+    /// The triggers mark the copy void whenever text changes without this
+    /// code re-asserting the state in the same transaction (an older app
+    /// version, another connection), and empty the index when every frame
+    /// is deleted so an older version's Clear also removes its words.
+    private static func createPrefixIndexIfPossible(on db: OpaquePointer) {
+        guard !prefixIndexExists(on: db) else { return }
+        do {
+            try execute("BEGIN IMMEDIATE;", on: db)
+            do {
+                try execute(
+                    """
+                    CREATE VIRTUAL TABLE frame_text_prefix_fts USING fts5(
+                        text,
+                        content = '',
+                        contentless_delete = 1,
+                        tokenize = 'unicode61 remove_diacritics 2',
+                        prefix = '1 2'
+                    );
+                    CREATE TABLE frame_text_prefix_state (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        built_through INTEGER NOT NULL,
+                        complete INTEGER NOT NULL,
+                        fingerprint INTEGER NOT NULL DEFAULT 0
+                    );
+                    -- An empty store's empty index is already complete.
+                    INSERT INTO frame_text_prefix_state(id, built_through, complete)
+                    SELECT 1, -1, 0 WHERE EXISTS (SELECT 1 FROM frame_text)
+                    UNION ALL
+                    SELECT 1, \(prefixIndexCopied), 1 WHERE NOT EXISTS (SELECT 1 FROM frame_text);
+                    CREATE TRIGGER frame_text_prefix_stale_on_insert AFTER INSERT ON frame_text BEGIN
+                        UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;
+                    END;
+                    CREATE TRIGGER frame_text_prefix_stale_on_update AFTER UPDATE OF text ON frame_text BEGIN
+                        UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;
+                    END;
+                    CREATE TRIGGER frame_text_prefix_stale_on_delete AFTER DELETE ON frame_text BEGIN
+                        UPDATE frame_text_prefix_state SET built_through = -1, complete = 0;
+                    END;
+                    CREATE TRIGGER frame_text_prefix_empty_on_clear AFTER DELETE ON frame_text
+                    WHEN NOT EXISTS (SELECT 1 FROM frame_text) BEGIN
+                        INSERT INTO frame_text_prefix_fts(frame_text_prefix_fts) VALUES('delete-all');
+                    END;
+                    """,
+                    on: db
+                )
+                try execute("COMMIT;", on: db)
+            } catch {
+                try? execute("ROLLBACK;", on: db)
+                throw error
+            }
+        } catch {
+            logger.error("Prefix search index unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private static let prefixTriggerNames = [
+        "frame_text_prefix_stale_on_insert", "frame_text_prefix_stale_on_update",
+        "frame_text_prefix_stale_on_delete", "frame_text_prefix_empty_on_clear"
+    ]
+    /// Every schema object a working index has, including FTS5's own tables.
+    private static let prefixSchemaNames = prefixTriggerNames + [
+        "frame_text_prefix_state", "frame_text_prefix_fts", "frame_text_prefix_fts_data",
+        "frame_text_prefix_fts_idx", "frame_text_prefix_fts_config", "frame_text_prefix_fts_docsize"
+    ]
+
+    private static func prefixSchemaObjectCount(on db: OpaquePointer) -> Int {
+        let names = prefixSchemaNames.map { "'\($0)'" }.joined(separator: ",")
+        return (try? withPreparedStatement(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN (\(names));", on: db
+        ) { statement in
+            sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+        }) ?? 0
+    }
+
+    private static func prefixSchemaPresent(on db: OpaquePointer) -> Bool {
+        prefixSchemaObjectCount(on: db) > 0
+    }
+
+    /// Drops the index, its state and its triggers in one transaction. When
+    /// a damaged FTS table cannot be dropped, the state and triggers, which
+    /// are what `frame_text` writes run, are dropped in their own transaction
+    /// first. Returns whether nothing that `frame_text` writes run is left.
+    @discardableResult
+    private static func dropPrefixSchema(on db: OpaquePointer) -> Bool {
+        let dropTriggersAndState = prefixTriggerNames.map { "DROP TRIGGER IF EXISTS \($0);" }.joined()
+            + "DROP TABLE IF EXISTS frame_text_prefix_state;"
+        do {
+            try executeInTransaction(dropTriggersAndState + "DROP TABLE IF EXISTS frame_text_prefix_fts;", on: db)
+            return true
+        } catch {
+            logger.error("Failed to remove prefix search index: \(error.localizedDescription)")
+        }
+        do {
+            try executeInTransaction(dropTriggersAndState, on: db)
+        } catch {
+            logger.error("Failed to remove prefix search triggers: \(error.localizedDescription)")
+            return false
+        }
+        do {
+            try executeInTransaction("DROP TABLE IF EXISTS frame_text_prefix_fts;", on: db)
+        } catch {
+            logger.error("Failed to remove damaged prefix search table: \(error.localizedDescription)")
+        }
+        return true
+    }
+
+    private static func executeInTransaction(_ sql: String, on db: OpaquePointer) throws {
+        try execute("BEGIN IMMEDIATE;", on: db)
+        do {
+            try execute(sql, on: db)
+            try execute("COMMIT;", on: db)
+        } catch {
+            try? execute("ROLLBACK;", on: db)
+            throw error
+        }
+    }
+
+    /// Removes an index that failed, so it never blocks OCR writes, prune
+    /// or Clear. Searches fall back at once; the index is rebuilt at the next
+    /// launch, or when the setting is turned on again.
+    private func removeBrokenPrefixIndex() {
+        hasPrefixIndex = false
+        prefixIndexUnavailable = true
+        prefixIndexValidated = false
+        guard let db else { return }
+        Self.dropPrefixSchema(on: db)
+    }
+
+    /// Runs a write of OCR data. If it fails while this connection uses the
+    /// index or any index object exists, the index is removed in its own
+    /// transaction and the write is retried once without it, so the real
+    /// data never depends on the index. That covers an index another
+    /// connection removed while this one still expects it.
+    private func withDataTransaction(_ body: () throws -> Void) throws {
+        do {
+            try withTransaction(body)
+        } catch {
+            guard let db, hasPrefixIndex || Self.prefixSchemaPresent(on: db) else { throw error }
+            Self.logger.error("Write failed with the prefix search index present; removing it: \(error.localizedDescription)")
+            removeBrokenPrefixIndex()
+            try withTransaction(body)
+        }
+    }
+
+    private static func prefixIndexExists(on db: OpaquePointer) -> Bool {
+        (try? hasRows(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'frame_text_prefix_state';",
+            on: db
+        )) ?? false
+    }
+
+    /// Turns the Faster search setting on or off for this launch and later
+    /// ones. On builds the index in the background while the existing search
+    /// serves; off falls back at once, then drops the index and its triggers
+    /// in one transaction and compacts the file to reclaim their space.
+    func setPrefixIndexEnabled(_ enabled: Bool) {
+        guard enabled != usesPrefixIndex else { return }
+        usesPrefixIndex = enabled
+        guard let db else { return }
+        if enabled {
+            Self.createPrefixIndexIfPossible(on: db)
+            hasPrefixIndex = Self.prefixIndexExists(on: db)
+            prefixIndexUnavailable = false
+            startPrefixIndexBuildIfNeeded()
+        } else {
+            // A running build sees no index at its next batch and stops.
+            hasPrefixIndex = false
+            prefixIndexValidated = false
+            dropPrefixIndex()
+        }
+    }
+
+    /// Drops the index and its triggers, then compacts like `clear()`. Does
+    /// nothing, including no compaction, when the store has no index.
+    private func dropPrefixIndex() {
+        guard let db, Self.prefixSchemaPresent(on: db) else { return }
+        guard Self.dropPrefixSchema(on: db) else { return }
+        Self.logger.info("Removed prefix search index")
+        do {
+            try execute("VACUUM;")
+            try checkpointTruncate()
+        } catch {
+            Self.logger.error("Compacting after removing prefix search index failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func readPrefixIndexState() throws -> PrefixIndexState? {
+        guard hasPrefixIndex else { return nil }
+        return try withPreparedStatement(
+            "SELECT built_through, complete, fingerprint FROM frame_text_prefix_state WHERE id = 1;"
+        ) { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw sqliteError(message: "Failed to read prefix index state")
+            }
+            return PrefixIndexState(
+                builtThrough: sqlite3_column_int64(statement, 0),
+                complete: sqlite3_column_int(statement, 1) == 1,
+                fingerprint: sqlite3_column_int64(statement, 2)
+            )
+        }
+    }
+
+    private func writePrefixIndexState(_ state: PrefixIndexState) throws {
+        try withPreparedStatement(
+            "UPDATE frame_text_prefix_state SET built_through = ?, complete = ?, fingerprint = ? WHERE id = 1;"
+        ) { statement in
+            guard sqlite3_bind_int64(statement, 1, state.builtThrough) == SQLITE_OK,
+                  sqlite3_bind_int(statement, 2, state.complete ? 1 : 0) == SQLITE_OK,
+                  sqlite3_bind_int64(statement, 3, state.fingerprint) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_DONE else {
+                throw sqliteError(message: "Failed to write prefix index state")
+            }
+        }
+    }
+
+    /// Contentless FTS5 indexes a repeated rowid twice, so every insert first
+    /// deletes the rowid.
+    private func insertPrefixIndexRow(_ rowID: Int64, text: String) throws {
+        try deletePrefixIndexRows([rowID])
+        try withPreparedStatement("INSERT INTO frame_text_prefix_fts(rowid, text) VALUES (?, ?);") { insert in
+            guard sqlite3_bind_int64(insert, 1, rowID) == SQLITE_OK,
+                  bindText(text, to: insert, index: 2),
+                  sqlite3_step(insert) == SQLITE_DONE else {
+                throw sqliteError(message: "Failed to insert prefix index row")
+            }
+        }
+    }
+
+    private func deletePrefixIndexRows(_ rowIDs: [Int64]) throws {
+        guard !rowIDs.isEmpty else { return }
+        try withPreparedStatement("DELETE FROM frame_text_prefix_fts WHERE rowid = ?;") { delete in
+            for rowID in rowIDs {
+                reset(delete)
+                guard sqlite3_bind_int64(delete, 1, rowID) == SQLITE_OK,
+                      sqlite3_step(delete) == SQLITE_DONE else {
+                    throw sqliteError(message: "Failed to delete prefix index row")
+                }
+            }
+        }
+    }
+
+    /// Current `frame_text_fts` rowids of these frames. Map entries are
+    /// confirmed with a rowid lookup; frames the map cannot confirm fall back
+    /// to a scan of the unindexed `frame_id` column.
+    private func ftsRowIDs(for frameIDs: [UUID]) throws -> [(rowID: Int64, frameKey: String)] {
+        var rowIDs: [(rowID: Int64, frameKey: String)] = []
+        var unresolved: [UUID] = []
+        try withPreparedStatement("SELECT 1 FROM frame_text_fts WHERE rowid = ? AND frame_id = ?;") { confirm in
+            for frameID in frameIDs {
+                guard let rowID = ftsRowIDsByFrameID[frameID] else {
+                    unresolved.append(frameID)
+                    continue
+                }
+                reset(confirm)
+                guard sqlite3_bind_int64(confirm, 1, rowID) == SQLITE_OK,
+                      bindFrameID(frameID, to: confirm, index: 2) else {
+                    throw sqliteError(message: "Failed to confirm FTS rowid")
+                }
+                if sqlite3_step(confirm) == SQLITE_ROW {
+                    rowIDs.append((rowID, frameID.uuidString))
+                } else {
+                    unresolved.append(frameID)
+                }
+            }
+        }
+        guard !unresolved.isEmpty else { return rowIDs }
+        let placeholders = Array(repeating: "?", count: unresolved.count).joined(separator: ",")
+        try withPreparedStatement("SELECT rowid, frame_id FROM frame_text_fts WHERE frame_id IN (\(placeholders));") { statement in
+            guard bindFrameIDs(unresolved, to: statement) else {
+                throw sqliteError(message: "Failed to bind FTS rowid lookup")
+            }
+            while true {
+                switch sqlite3_step(statement) {
+                case SQLITE_ROW:
+                    rowIDs.append((sqlite3_column_int64(statement, 0), String(cString: sqlite3_column_text(statement, 1))))
+                case SQLITE_DONE:
+                    return
+                default:
+                    throw sqliteError(message: "Failed to look up FTS rowids")
+                }
+            }
+        }
+        return rowIDs
+    }
+
+    private func finishOpening() async {
+        migrateLegacyCacheIfNeeded()
+        // A search may already have loaded it; rows written since resolve
+        // through the map or, once, through SQLite.
+        if ftsMapDataVersion == nil {
+            loadFTSFrameIDs()
+        }
+        if usesPrefixIndex {
+            startPrefixIndexBuildIfNeeded()
+        } else {
+            dropPrefixIndex()
+        }
+    }
+
+    private func startPrefixIndexBuildIfNeeded() {
+        guard hasPrefixIndex, prefixIndexBuild == nil, !prefixIndexUnavailable else { return }
+        prefixIndexBuild = Task(priority: .utility) { [weak self] in
+            await self?.buildPrefixIndex()
+        }
+    }
+
+    /// Copies `frame_text_fts` into the prefix index in short transactions,
+    /// yielding the actor between them so searches and OCR writes interleave.
+    /// Progress is committed with each batch, so a killed build resumes.
+    private func buildPrefixIndex() async {
+        defer { prefixIndexBuild = nil }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var copiedRows = 0
+        var verificationFailed = false
+        do {
+            if let state = try readPrefixIndexState(), state.complete {
+                // A persisted index is used only after it still has one row
+                // per frame and its rows map to the same frames, which an
+                // older version's FTS repair can change without a trigger.
+                let checkStart = ProcessInfo.processInfo.systemUptime
+                let matches = try prefixIndexCountMatches() && state.fingerprint == ftsFingerprint()
+                let checkMilliseconds = (ProcessInfo.processInfo.systemUptime - checkStart) * 1_000
+                #if DEBUG
+                lastPrefixIndexLaunchCheckMilliseconds = checkMilliseconds
+                #endif
+                if matches {
+                    prefixIndexValidated = true
+                    Self.logger.info("Prefix search index checked (ms=\(Int(checkMilliseconds)))")
+                    return
+                }
+                Self.logger.info("Prefix search index no longer matches; rebuilding")
+                try withTransaction {
+                    try writePrefixIndexState(PrefixIndexState(builtThrough: -1, complete: false, fingerprint: 0))
+                }
+            }
+            while true {
+                var finished = false
+                try withTransaction {
+                    guard var state = try readPrefixIndexState(), !state.complete else {
+                        finished = true
+                        return
+                    }
+                    if state.builtThrough < 0 {
+                        try execute("INSERT INTO frame_text_prefix_fts(frame_text_prefix_fts) VALUES('delete-all');")
+                        state.builtThrough = 0
+                        state.fingerprint = 0
+                    }
+                    if state.builtThrough == Self.prefixIndexCopied {
+                        state.complete = try prefixIndexMatchesFTS() && state.fingerprint == ftsFingerprint()
+                        prefixIndexValidated = state.complete
+                        if !state.complete {
+                            state.builtThrough = -1
+                            prefixIndexUnavailable = true
+                            verificationFailed = true
+                        }
+                        finished = true
+                    } else {
+                        let batch = try copyPrefixIndexBatch(after: state.builtThrough)
+                        copiedRows += batch.count
+                        state.fingerprint &+= batch.fingerprint
+                        state.builtThrough = batch.lastRowID ?? Self.prefixIndexCopied
+                    }
+                    try writePrefixIndexState(state)
+                }
+                if finished { break }
+                #if DEBUG
+                if let limit = prefixIndexBatchLimit {
+                    prefixIndexBatchLimit = limit - 1
+                    if limit <= 1 { return }
+                }
+                #endif
+                await Task.yield()
+            }
+        } catch {
+            Self.logger.error("Prefix search index build failed: \(error.localizedDescription)")
+            removeBrokenPrefixIndex()
+            return
+        }
+        // A build that stopped because the setting was turned off is quiet.
+        guard verificationFailed || (copiedRows > 0 && (try? readPrefixIndexState())??.complete == true) else { return }
+        let milliseconds = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        if verificationFailed {
+            Self.logger.error("Prefix search index failed verification (rows=\(copiedRows), ms=\(milliseconds))")
+        } else {
+            Self.logger.info("Prefix search index ready (rows=\(copiedRows), ms=\(milliseconds))")
+        }
+    }
+
+    private func copyPrefixIndexBatch(after rowID: Int64) throws -> (count: Int, lastRowID: Int64?, fingerprint: Int64) {
+        try withPreparedStatement(
+            "SELECT rowid, text, frame_id FROM frame_text_fts WHERE rowid > ? ORDER BY rowid LIMIT ?;"
+        ) { select in
+            guard sqlite3_bind_int64(select, 1, rowID) == SQLITE_OK,
+                  sqlite3_bind_int(select, 2, Self.prefixIndexBatchSize) == SQLITE_OK else {
+                throw sqliteError(message: "Failed to bind prefix index copy")
+            }
+            return try withPreparedStatement(
+                "INSERT INTO frame_text_prefix_fts(rowid, text) VALUES (?, ?);"
+            ) { insert in
+                var count = 0
+                var lastRowID: Int64?
+                var fingerprint: Int64 = 0
+                while true {
+                    switch sqlite3_step(select) {
+                    case SQLITE_ROW:
+                        let copiedRowID = sqlite3_column_int64(select, 0)
+                        reset(insert)
+                        guard sqlite3_bind_int64(insert, 1, copiedRowID) == SQLITE_OK,
+                              sqlite3_bind_value(insert, 2, sqlite3_column_value(select, 1)) == SQLITE_OK,
+                              sqlite3_step(insert) == SQLITE_DONE else {
+                            throw sqliteError(message: "Failed to copy prefix index row")
+                        }
+                        fingerprint &+= Self.prefixRowDigest(copiedRowID, frameKey: Self.columnBytes(select, 2))
+                        count += 1
+                        lastRowID = copiedRowID
+                    case SQLITE_DONE:
+                        return (count, lastRowID, fingerprint)
+                    default:
+                        throw sqliteError(message: "Failed to read rows for prefix index")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verification before searches switch over: the same rowids as
+    /// `frame_text_fts`, and the same hits for common one-letter prefixes.
+    private func prefixIndexMatchesFTS() throws -> Bool {
+        let rowIDDifference = try withPreparedStatement(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM (SELECT rowid FROM frame_text_fts EXCEPT SELECT rowid FROM frame_text_prefix_fts))
+                + (SELECT COUNT(*) FROM (SELECT rowid FROM frame_text_prefix_fts EXCEPT SELECT rowid FROM frame_text_fts));
+            """
+        ) { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw sqliteError(message: "Failed to compare prefix index rowids")
+            }
+            return sqlite3_column_int64(statement, 0)
+        }
+        guard rowIDDifference == 0 else { return false }
+        for probe in ["\"a\"*", "\"e\"*", "\"s\"*", "\"t\"*"] {
+            let counts = try ["frame_text_fts", "frame_text_prefix_fts"].map { table in
+                try withPreparedStatement("SELECT COUNT(*) FROM \(table) WHERE \(table) MATCH ?;") { statement in
+                    guard bindText(probe, to: statement, index: 1),
+                          sqlite3_step(statement) == SQLITE_ROW else {
+                        throw sqliteError(message: "Failed to probe prefix index")
+                    }
+                    return sqlite3_column_int64(statement, 0)
+                }
+            }
+            guard counts[0] == counts[1] else { return false }
+        }
+        return true
+    }
+
+    /// Order-independent digest of one rowid→frame pair, stable across
+    /// launches: FNV-1a of the stored frame ID mixed with the rowid.
+    private static func prefixRowDigest<Bytes: Sequence>(_ rowID: Int64, frameKey: Bytes) -> Int64
+    where Bytes.Element == UInt8 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in frameKey {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        var mixed = hash ^ (UInt64(bitPattern: rowID) &* 0x9e37_79b9_7f4a_7c15)
+        mixed = (mixed ^ (mixed >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        mixed = (mixed ^ (mixed >> 27)) &* 0x94d0_49bb_1331_11eb
+        return Int64(bitPattern: mixed ^ (mixed >> 31))
+    }
+
+    private static func columnBytes(_ statement: OpaquePointer, _ column: Int32) -> UnsafeBufferPointer<UInt8> {
+        UnsafeBufferPointer(start: sqlite3_column_text(statement, column), count: Int(sqlite3_column_bytes(statement, column)))
+    }
+
+    /// Digest of every current `frame_text_fts` rowid→frame pair.
+    private func ftsFingerprint() throws -> Int64 {
+        try withPreparedStatement("SELECT rowid, frame_id FROM frame_text_fts;") { statement in
+            var fingerprint: Int64 = 0
+            while true {
+                switch sqlite3_step(statement) {
+                case SQLITE_ROW:
+                    fingerprint &+= Self.prefixRowDigest(sqlite3_column_int64(statement, 0), frameKey: Self.columnBytes(statement, 1))
+                case SQLITE_DONE:
+                    return fingerprint
+                default:
+                    throw sqliteError(message: "Failed to fingerprint FTS rows")
+                }
+            }
+        }
+    }
+
+    /// Cheap launch check that a verified index still has one row per frame.
+    private func prefixIndexCountMatches() throws -> Bool {
+        let counts = try ["frame_text", "frame_text_prefix_fts"].map { table in
+            try withPreparedStatement("SELECT COUNT(*) FROM \(table);") { statement in
+                guard sqlite3_step(statement) == SQLITE_ROW else {
+                    throw sqliteError(message: "Failed to count prefix index rows")
+                }
+                return sqlite3_column_int64(statement, 0)
+            }
+        }
+        return counts[0] == counts[1]
+    }
+
+    // MARK: - FTS rowid map
+
+    private func dataVersion() throws -> Int64 {
+        try withPreparedStatement("PRAGMA data_version;") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw sqliteError(message: "Failed to read data version")
+            }
+            return sqlite3_column_int64(statement, 0)
+        }
+    }
+
+    private func loadFTSFrameIDs() {
+        frameIDsByFTSRowID = [:]
+        ftsRowIDsByFrameID = [:]
+        ftsMapDataVersion = nil
+        do {
+            ftsMapDataVersion = try dataVersion()
+            try withPreparedStatement("SELECT rowid, frame_id FROM frame_text_fts;") { statement in
+                while true {
+                    switch sqlite3_step(statement) {
+                    case SQLITE_ROW:
+                        if let cText = sqlite3_column_text(statement, 1),
+                           let frameID = UUID(uuidString: String(cString: cText)) {
+                            recordFTSRow(sqlite3_column_int64(statement, 0), for: frameID)
+                        }
+                    case SQLITE_DONE:
+                        return
+                    default:
+                        throw sqliteError(message: "Failed to load FTS frame IDs")
+                    }
+                }
+            }
+        } catch {
+            // Leave the map unloaded so the open or the next search retries.
+            ftsMapDataVersion = nil
+            Self.logger.error("Failed to load FTS frame IDs: \(error.localizedDescription)")
+        }
+    }
+
+    private func recordFTSRow(_ rowID: Int64, for frameID: UUID) {
+        if let previousRowID = ftsRowIDsByFrameID.updateValue(rowID, forKey: frameID),
+           previousRowID != rowID,
+           frameIDsByFTSRowID[previousRowID] == frameID {
+            frameIDsByFTSRowID[previousRowID] = nil
+        }
+        // SQLite may reuse the rowid of a deleted row for a new one.
+        if let displacedFrameID = frameIDsByFTSRowID.updateValue(frameID, forKey: rowID),
+           displacedFrameID != frameID,
+           ftsRowIDsByFrameID[displacedFrameID] == rowID {
+            ftsRowIDsByFrameID[displacedFrameID] = nil
+        }
+    }
+
+    private func forgetFTSRows(for frameIDs: [UUID]) {
+        for frameID in frameIDs {
+            if let rowID = ftsRowIDsByFrameID.removeValue(forKey: frameID),
+               frameIDsByFTSRowID[rowID] == frameID {
+                frameIDsByFTSRowID[rowID] = nil
             }
         }
     }
@@ -855,10 +1630,6 @@ actor TextCache {
         sqlite3_bind_double(statement, index, value) == SQLITE_OK
     }
 
-    private func bindInt32(_ value: Int32, to statement: OpaquePointer, index: Int32) -> Bool {
-        sqlite3_bind_int(statement, index, value) == SQLITE_OK
-    }
-
     private func withQueryCancellation<T>(
         _ cancellation: TextCacheQueryCancellationState,
         _ body: () throws -> T
@@ -881,20 +1652,86 @@ actor TextCache {
         includesSubstringFallback: Bool,
         literalTokens: [String],
         asciiMatchQuery: String?,
-        limit: Int32,
         sinceEpoch: TimeInterval?
-    ) throws -> [UUID] {
-        let timestampPredicate = sinceEpoch == nil ? "" : " AND frame_text.timestamp >= ?"
-        var sources: [String] = []
-        if matchQuery != nil {
-            sources.append(
-                """
-                SELECT frame_text.frame_id, frame_text.timestamp
-                FROM frame_text_fts
-                JOIN frame_text ON frame_text.frame_id = frame_text_fts.frame_id
-                WHERE frame_text_fts MATCH ?\(timestampPredicate)
-                """
-            )
+    ) throws -> Set<UUID> {
+        // One read transaction, so the index state, the MATCH, the rowid
+        // lookups and the filters all see the same snapshot.
+        #if DEBUG
+        if let hook = beforeSearchSnapshotHookForTesting {
+            beforeSearchSnapshotHookForTesting = nil
+            hook()
+        }
+        #endif
+        try execute("BEGIN;")
+        defer {
+            if (try? execute("COMMIT;")) == nil { _ = try? execute("ROLLBACK;") }
+        }
+        // The map is reloaded before the search starts; if another connection
+        // committed since, its rowids may belong to other frames, so this
+        // snapshot resolves every hit from SQLite instead.
+        let mapIsCurrent = ftsMapDataVersion != nil && (try? dataVersion()) == ftsMapDataVersion
+        var matches = Set<UUID>()
+        func collectMatches(from table: String, matchQuery: String) throws {
+            try withPreparedStatement(
+                "SELECT rowid FROM \(table) WHERE \(table) MATCH ?;"
+            ) { statement in
+                guard bindText(matchQuery, to: statement, index: 1) else {
+                    throw sqliteError(message: "Text search query failed to bind")
+                }
+                try withPreparedStatement("SELECT frame_id FROM frame_text_fts WHERE rowid = ?;") { lookup in
+                    while true {
+                        let stepResult = sqlite3_step(statement)
+                        guard stepResult == SQLITE_ROW else {
+                            guard stepResult == SQLITE_DONE else {
+                                throw sqliteError(message: "Text search query failed")
+                            }
+                            return
+                        }
+                        let rowID = sqlite3_column_int64(statement, 0)
+                        if mapIsCurrent, let frameID = frameIDsByFTSRowID[rowID] {
+                            matches.insert(frameID)
+                            continue
+                        }
+                        #if DEBUG
+                        ftsRowIDMissCount += 1
+                        #endif
+                        reset(lookup)
+                        guard sqlite3_bind_int64(lookup, 1, rowID) == SQLITE_OK,
+                              sqlite3_step(lookup) == SQLITE_ROW,
+                              let cText = sqlite3_column_text(lookup, 0),
+                              let frameID = UUID(uuidString: String(cString: cText)) else {
+                            continue
+                        }
+                        recordFTSRow(rowID, for: frameID)
+                        matches.insert(frameID)
+                    }
+                }
+            }
+        }
+        if let matchQuery {
+            // Read inside the snapshot with no suspension point before the
+            // MATCH, so a build that voids and empties the index cannot run
+            // in between. An index voided by an outside write is rebuilt at
+            // the next launch; searches never write.
+            // A commit from another connection after the launch-time check
+            // (mapIsCurrent false) may have renumbered rows under the index.
+            let usesPrefixIndex = mapIsCurrent && prefixIndexValidated
+                && (try? readPrefixIndexState())??.complete == true
+            #if DEBUG
+            if usesPrefixIndex { prefixIndexSearchCount += 1 }
+            #endif
+            do {
+                try collectMatches(from: usesPrefixIndex ? "frame_text_prefix_fts" : "frame_text_fts", matchQuery: matchQuery)
+            } catch where usesPrefixIndex && !Task.isCancelled && db.map(sqlite3_errcode) != SQLITE_INTERRUPT {
+                // A damaged index must not fail the search: answer from the
+                // main table and stop using the index until it is rebuilt.
+                Self.logger.error("Prefix search index query failed; searching without it: \(error.localizedDescription)")
+                hasPrefixIndex = false
+                prefixIndexUnavailable = true
+                prefixIndexValidated = false
+                matches.removeAll()
+                try collectMatches(from: "frame_text_fts", matchQuery: matchQuery)
+            }
         }
         if includesSubstringFallback {
             #if DEBUG
@@ -916,30 +1753,9 @@ actor TextCache {
             let asciiPredicate = asciiMatchQuery == nil
                 ? ""
                 : " AND frame_id IN (SELECT frame_id FROM frame_text_fts WHERE frame_text_fts MATCH ?)"
-            sources.append(
-                """
-                SELECT frame_text.frame_id, frame_text.timestamp
-                FROM frame_text
-                WHERE \(literalPredicates)\(asciiPredicate)\(timestampPredicate)
-                """
-            )
-        }
-        let sql = "SELECT frame_id FROM (\(sources.joined(separator: " UNION "))) ORDER BY timestamp DESC LIMIT ?;"
-        return try withPreparedStatement(sql) { statement in
-            var bindIndex: Int32 = 1
-            if let matchQuery {
-                guard bindText(matchQuery, to: statement, index: bindIndex) else {
-                    throw sqliteError(message: "Text search query failed to bind")
-                }
-                bindIndex += 1
-                if let sinceEpoch {
-                    guard bindDouble(sinceEpoch, to: statement, index: bindIndex) else {
-                        throw sqliteError(message: "Text search query failed to bind")
-                    }
-                    bindIndex += 1
-                }
-            }
-            if includesSubstringFallback {
+            let sql = "SELECT frame_id FROM frame_text WHERE \(literalPredicates)\(asciiPredicate);"
+            try withPreparedStatement(sql) { statement in
+                var bindIndex: Int32 = 1
                 if literalTokens.isEmpty {
                     guard bindText(query, to: statement, index: bindIndex) else {
                         throw sqliteError(message: "Text search query failed to bind")
@@ -959,20 +1775,19 @@ actor TextCache {
                     guard bindText(asciiMatchQuery, to: statement, index: bindIndex) else {
                         throw sqliteError(message: "Text search query failed to bind")
                     }
-                    bindIndex += 1
                 }
-                if let sinceEpoch {
-                    guard bindDouble(sinceEpoch, to: statement, index: bindIndex) else {
-                        throw sqliteError(message: "Text search query failed to bind")
-                    }
-                    bindIndex += 1
-                }
+                matches.formUnion(try readFrameIDs(from: statement, errorMessage: "Text search query failed"))
             }
-            guard bindInt32(limit, to: statement, index: bindIndex) else {
-                throw sqliteError(message: "Text search query failed to bind")
-            }
-            return try readFrameIDs(from: statement, errorMessage: "Text search query failed")
         }
+        if let sinceEpoch, !matches.isEmpty {
+            try withPreparedStatement("SELECT frame_id FROM frame_text WHERE timestamp >= ?;") { statement in
+                guard bindDouble(sinceEpoch, to: statement, index: 1) else {
+                    throw sqliteError(message: "Text search query failed to bind")
+                }
+                matches.formIntersection(try readFrameIDs(from: statement, errorMessage: "Text search query failed"))
+            }
+        }
+        return matches
     }
 
     private func readFrameIDs(from statement: OpaquePointer, errorMessage: String) throws -> [UUID] {

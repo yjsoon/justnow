@@ -222,11 +222,11 @@ nonisolated func timelinePrefetchFrames(
     radius: Int
 ) -> [StoredFrame] {
     guard entries.indices.contains(selectedIndex), radius > 0 else { return [] }
-    let lowerBound = max(0, selectedIndex - radius)
-    let upperBound = min(entries.count - 1, selectedIndex + radius)
     var seenFrameIDs: Set<UUID> = [entries[selectedIndex].frame.id]
-    return (lowerBound...upperBound).compactMap { index in
-        guard index != selectedIndex else { return nil }
+    // Nearest first, older before newer at each distance: prefetch stops when
+    // the cache budget is full, so the likeliest next frames load first.
+    return (1...radius).flatMap { [selectedIndex - $0, selectedIndex + $0] }.compactMap { index in
+        guard entries.indices.contains(index) else { return nil }
         let frame = entries[index].frame
         return seenFrameIDs.insert(frame.id).inserted ? frame : nil
     }
@@ -310,6 +310,8 @@ class OverlayViewModel {
     private var hasResolvedSearchSinceQueryStarted = false
     private var searchTask: Task<Void, Never>?
     private var imagePrefetchTask: Task<Void, Never>?
+    /// Pixel bounds the preview draws frames into; prefetch decodes at this size.
+    @ObservationIgnored private(set) var previewFittingPixelSize: CGSize = .zero
     private var resolvedSearchRequest: SearchRequest?
     /// The request whose cache query failed. Distinct from a resolved empty
     /// result so the UI can show a retryable error instead of "No matches".
@@ -687,12 +689,25 @@ class OverlayViewModel {
             selectedIndex: selectedIndex,
             radius: Self.fullImagePrefetchRadius
         )
-        guard !framesToPrefetch.isEmpty else { return }
+        let fittingPixelSize = previewFittingPixelSize
+        guard !framesToPrefetch.isEmpty, fittingPixelSize.width >= 1, fittingPixelSize.height >= 1 else { return }
 
         let buffer = frameBuffer
+        let selectedFrame = currentFrame
         imagePrefetchTask = Task(priority: .utility) {
-            await buffer.prefetchFullImages(for: framesToPrefetch)
+            await buffer.prefetchPreviewImages(
+                for: framesToPrefetch,
+                keeping: selectedFrame,
+                fittingPixelSize: fittingPixelSize
+            )
         }
+    }
+
+    /// Called by the preview once it knows its size, and again when it changes.
+    func setPreviewFittingPixelSize(_ size: CGSize) {
+        guard size != previewFittingPixelSize else { return }
+        previewFittingPixelSize = size
+        prefetchImagesNearSelection()
     }
 
     func scrollBy(_ delta: CGFloat) {
@@ -978,6 +993,8 @@ class OverlayViewModel {
     }
 
     func setPresentedFrame(_ frame: StoredFrame?) {
+        // A late load must not restore a backdrop once search shows nothing.
+        guard frame == nil || !displayedEntries.isEmpty else { return }
         guard presentedFrame?.id != frame?.id else { return }
         presentedFrame = frame
     }
@@ -1027,14 +1044,13 @@ class OverlayViewModel {
 
         searchTask = Task {
             let startedAt = ProcessInfo.processInfo.systemUptime
-            let matchedIDs: [UUID]
+            let matchedIDs: Set<UUID>
             do {
                 // The leased snapshot, not an arbitrary database cap, defines
-                // the result set. Filtering happens below because one physical
-                // frame can represent several logical timeline spans.
-                // Cache timestamps may predate a recent span after reconnect
-                // skips startup reconciliation; only span bounds define scope.
-                matchedIDs = try await cache.searchFrameIDs(matching: request.query, limit: .max)
+                // the result set and its order. Filtering happens below
+                // because one physical frame can represent several logical
+                // timeline spans, and only span bounds define scope.
+                matchedIDs = try await cache.searchFrameIDs(matching: request.query)
             } catch is CancellationError {
                 return
             } catch {
@@ -1061,8 +1077,7 @@ class OverlayViewModel {
             // Includes actor queueing and SQL, not just SQLite execution time.
             let cacheFinishedAt = ProcessInfo.processInfo.systemUptime
             let cacheMilliseconds = Int((cacheFinishedAt - startedAt) * 1_000)
-            let matchedIDSet = Set(matchedIDs)
-            let leasedMatches = leasedEntries.filter { matchedIDSet.contains($0.frame.id) }
+            let leasedMatches = leasedEntries.filter { matchedIDs.contains($0.frame.id) }
             var timeDropped = 0
             var displayDropped = 0
             let results = leasedMatches.filter { entry in
@@ -1089,7 +1104,7 @@ class OverlayViewModel {
             let finalResults = results
             let indexHitCount = matchedIDs.count
             let leasedMatchCount = leasedMatches.count
-            let unleasedHits = matchedIDSet.count - Set(leasedMatches.map(\.frame.id)).count
+            let unleasedHits = matchedIDs.count - Set(leasedMatches.map(\.frame.id)).count
             let filterMilliseconds = Int((ProcessInfo.processInfo.systemUptime - cacheFinishedAt) * 1_000)
             let timeDropCount = timeDropped
             let displayDropCount = displayDropped

@@ -155,9 +155,6 @@ struct SearchUnavailableStateView: View {
             Text("Search unavailable")
                 .font(.headline)
                 .foregroundStyle(.white.opacity(0.6))
-            Text("The search index could not answer this request.")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.45))
             Button(action: onRetry) {
                 Text("Retry")
                     .font(.caption)
@@ -183,10 +180,6 @@ struct SearchSearchingStateView: View {
             Text("Searching")
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.82))
-
-            Text("Looking through indexed screen text as you type")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.52))
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 24)
