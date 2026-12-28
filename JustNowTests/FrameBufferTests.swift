@@ -2723,21 +2723,10 @@ final class FrameBufferTests: XCTestCase {
                         "\(context) step \(step)"
                     )
                     if step % 25 == 24 {
-                        // A durable round trip can move a Date by one ULP, so
-                        // compare epoch times at microsecond precision.
-                        func comparable(_ entries: [TimelineEntry]) -> Set<String> {
-                            Set(entries.map { entry in
-                                let span = entry.span
-                                let times = [span.startedAt, span.observedThroughAt]
-                                    .map { ($0.timeIntervalSince1970 * 1_000_000).rounded() }
-                                return "\(span.id) \(entry.frame.id) \(span.sessionID) \(times) "
-                                    + "\(span.observationCount) \(String(describing: span.displayID)) \(entry.frame.hash)"
-                            })
-                        }
                         let repositoryTimeline = await repository.orderedTimeline()
                         XCTAssertEqual(
-                            comparable(buffer.getTimelineEntries()),
-                            comparable(repositoryTimeline),
+                            timelineDifferences(buffer.getTimelineEntries(), repositoryTimeline),
+                            [],
                             "\(context) step \(step)"
                         )
                     }
@@ -2847,6 +2836,100 @@ final class FrameBufferTests: XCTestCase {
         await buffer.addFrameSync(x, timestamp: Date(timeIntervalSince1970: 199.8), display: display)
         let saves = await probe.saveRequests().count
         XCTAssertEqual(saves, 2)
+    }
+
+    /// The comparison the randomized test relies on: times one ULP apart
+    /// match even across a microsecond rounding boundary, and a repeated row
+    /// is reported even when both timelines repeat it.
+    func testTimelineDifferencesToleratesOneULPAndReportsRepeatedRows() {
+        func entry(_ id: UUID, start: Double, count: Int = 1) -> TimelineEntry {
+            let frame = StoredFrame(
+                id: id, timestamp: Date(timeIntervalSince1970: start), hash: 1, displayID: nil, displayName: nil
+            )
+            return TimelineEntry(
+                span: TimelineSpan(
+                    id: id, frameID: id, sessionID: id,
+                    startedAt: Date(timeIntervalSince1970: start),
+                    observedThroughAt: Date(timeIntervalSince1970: start),
+                    observationCount: count, displayID: nil, displayName: nil
+                ),
+                frame: frame
+            )
+        }
+        func roundedMicroseconds(_ entry: TimelineEntry) -> Double {
+            (entry.span.startedAt.timeIntervalSince1970 * 1_000_000).rounded()
+        }
+
+        // Step by one ULP (about 0.24 µs at this date) to the pair of
+        // adjacent times that round to different whole microseconds.
+        var time = 1_798_444_800.0
+        while (time * 1_000_000).rounded() == (time.nextUp * 1_000_000).rounded() {
+            time = time.nextUp
+        }
+        let a = UUID(), b = UUID()
+        let below = entry(a, start: time)
+        let above = entry(a, start: time.nextUp)
+        XCTAssertNotEqual(below.span.startedAt, above.span.startedAt)
+        XCTAssertNotEqual(roundedMicroseconds(below), roundedMicroseconds(above))
+        XCTAssertEqual(timelineDifferences([below], [above]), [])
+
+        // Beyond the tolerance, and in any other field, rows must match.
+        XCTAssertEqual(timelineDifferences([below], [entry(a, start: time + 0.000_003)]).count, 2)
+        XCTAssertEqual(timelineDifferences([below], [entry(a, start: time, count: 2)]).count, 1)
+        XCTAssertEqual(timelineDifferences([below], [entry(b, start: time)]).count, 1)
+
+        // A repeated row, on one side or on both.
+        let other = entry(b, start: time + 1)
+        XCTAssertFalse(timelineDifferences([below, other], [below, other, other]).isEmpty)
+        XCTAssertFalse(timelineDifferences([below, other, other], [below, other, other]).isEmpty)
+        XCTAssertEqual(timelineDifferences([below, other], [other, below]), [])
+    }
+
+    /// What differs between two timelines that should hold the same spans, in
+    /// any order. Rows are matched by span ID, which must not repeat. A
+    /// durable round trip can move a Date by one ULP, so times may differ by
+    /// up to a microsecond; every other compared field must be equal.
+    private func timelineDifferences(_ lhs: [TimelineEntry], _ rhs: [TimelineEntry]) -> [String] {
+        var differences: [String] = []
+        if lhs.count != rhs.count {
+            differences.append("row counts \(lhs.count) and \(rhs.count)")
+        }
+        var rows: [[UUID: TimelineEntry]] = []
+        for (name, entries) in [("first", lhs), ("second", rhs)] {
+            var byID: [UUID: TimelineEntry] = [:]
+            for entry in entries {
+                if byID.updateValue(entry, forKey: entry.span.id) != nil {
+                    differences.append("\(name) timeline repeats span \(entry.span.id)")
+                }
+            }
+            rows.append(byID)
+        }
+        let ids = Set(rows[0].keys)
+        if ids != Set(rows[1].keys) {
+            differences.append("span IDs differ: \(ids.symmetricDifference(rows[1].keys))")
+        }
+        for id in ids.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let left = rows[0][id], let right = rows[1][id] else { continue }
+            func exact<Value: Equatable>(_ field: String, _ value: (TimelineEntry) -> Value) {
+                if value(left) != value(right) {
+                    differences.append("span \(id) \(field): \(value(left)) and \(value(right))")
+                }
+            }
+            exact("frame") { $0.frame.id }
+            exact("session") { $0.span.sessionID }
+            exact("observation count") { $0.span.observationCount }
+            exact("display") { $0.span.displayID }
+            exact("hash") { $0.frame.hash }
+            for (field, time) in [
+                ("start", \TimelineSpan.startedAt), ("observed through", \TimelineSpan.observedThroughAt)
+            ] {
+                let gap = left.span[keyPath: time].timeIntervalSince(right.span[keyPath: time])
+                if abs(gap) > 0.000_001 {
+                    differences.append("span \(id) \(field) differs by \(gap) s")
+                }
+            }
+        }
+        return differences
     }
 
     private func makeStructuredImage(seed: Int) throws -> CGImage {
