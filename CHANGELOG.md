@@ -8,6 +8,16 @@ All notable changes to JustNow will be documented in this file.
 - Add Watch, which alerts your phone when this Mac asks for approval. Choose Rewind, Watch or Both the first time JustNow opens, or under Mode in Settings > General. Watch on its own keeps no screen history, and the menu bar icon shows which of the two is running. Alerts go through a private ntfy topic that JustNow generates and shows in Settings > Watch. You can use your own ntfy server instead of ntfy.sh. If you already use JustNow, it keeps rewinding as before.
 - Answer approval prompts from your phone. In Settings > Watch, turn on the kinds of prompt you want buttons for, such as privacy requests, and a tap on the alert presses that button on your Mac. It is off until you turn a kind on, JustNow never types a password, and each press is saved with a picture on your Mac. Answers travel through ntfy, or straight to your Mac over Tailscale if you choose the local endpoint. You can also turn off the picture in alerts.
 
+## [1.5.12] - 2026-12-28
+
+### Changed
+- Lead the Screen Recording guide and alert with the + button. On macOS 27.3 a new install may not appear in the Screen & System Audio Recording list by itself, and dragging it in is unreliable, so the guide now says to click +, select JustNow and click Add, or just turn it on if it is already listed. The drag row is gone and the alert is shorter.
+- Do less work with a long history. Stepping through rewind or search results now finds the selected moment directly instead of scanning the whole list, and saving a new moment adds it to the timeline in place instead of rebuilding it.
+- Label the rewind search field and its time range for accessibility tools, and mark the active display as selected. The time range is now one named button instead of two unnamed controls.
+
+### Fixed
+- Never delete history when a saved time or the retention setting is invalid. JustNow now skips that clean-up pass instead of acting on bad dates.
+
 ## [1.5.11] - 2026-12-25
 
 ### Changed

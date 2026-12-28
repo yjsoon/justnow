@@ -385,6 +385,65 @@ final class HybridFrameRepositoryTests: XCTestCase {
         XCTAssertEqual(timeline.map(\.span.observationCount), [1, 1])
     }
 
+    func testLeaseMergesInterleavedVolatileAndDurableDisplays() async throws {
+        let repository = HybridFrameRepository(frameStore: try FrameStore(directory: directory))
+        let first = UUID()
+        let second = UUID()
+        _ = try await repository.beginCaptureSession(at: Date(timeIntervalSince1970: 400))
+        for (time, display) in [(400.0, first), (401, first), (402, second), (402, first)] {
+            _ = try await repository.recordEncodedCapture(
+                makeFrame(at: time, displayID: display), jpegData: Data([UInt8(time - 399)])
+            )
+        }
+        let snapshot = await repository.acquireCurrentTimelineSnapshotLease()
+        let fresh = await repository.orderedTimeline()
+        _ = await snapshot.lease.release()
+        XCTAssertEqual(snapshot.entries, fresh)
+        XCTAssertEqual(snapshot.entries.count, 4)
+    }
+
+    func testRepeatedDurableIDReceivesResidentExtensionOnEveryRow() async throws {
+        let store = try FrameStore(directory: directory)
+        let durable = HybridDurableRepositoryProbe(base: DiskFrameRepository(frameStore: store))
+        await durable.repeatFirstDurableRow()
+        let repository = HybridFrameRepository(durableRepository: durable)
+        let display = UUID()
+        _ = try await repository.beginCaptureSession(at: Date(timeIntervalSince1970: 400))
+        for second in [400.0, 401.0] {
+            _ = try await repository.recordEncodedCapture(
+                makeFrame(at: second, displayID: display), jpegData: Data([1])
+            )
+        }
+        let snapshot = await repository.acquireCurrentTimelineSnapshotLease()
+        let fresh = await repository.orderedTimeline()
+        _ = await snapshot.lease.release()
+        XCTAssertEqual(snapshot.entries, fresh)
+        XCTAssertEqual(snapshot.entries.count, 2)
+        XCTAssertEqual(snapshot.entries.first, snapshot.entries.last)
+        XCTAssertEqual(snapshot.entries.first?.span.observedThroughAt, Date(timeIntervalSince1970: 401))
+    }
+
+    func testSnapshotKeepsOriginalStoreLockedAcrossRepositoryReplacement() async throws {
+        var repository = HybridFrameRepository(frameStore: try FrameStore(directory: directory))
+        let replacement = directory.appendingPathComponent("replacement")
+        do {
+            _ = try await repository.beginCaptureSession(at: Date(timeIntervalSince1970: 400))
+            let frame = makeFrame(at: 400, displayID: UUID())
+            _ = try await repository.recordEncodedCapture(frame, jpegData: Data([1]))
+            let snapshot = await repository.acquireCurrentTimelineSnapshotLease()
+            repository = HybridFrameRepository(frameStore: try FrameStore(directory: replacement))
+            let current = await repository.acquireCurrentTimelineSnapshotLease()
+            XCTAssertTrue(current.entries.isEmpty)
+            XCTAssertEqual(snapshot.entries.map(\.frame.id), [frame.id])
+            XCTAssertThrowsError(try FrameStore(directory: directory)) { error in
+                guard case FrameStoreError.storeInUse = error else { return XCTFail("Expected store lock") }
+            }
+            _ = await snapshot.lease.release()
+            _ = await current.lease.release()
+        }
+        XCTAssertNoThrow(try FrameStore(directory: directory))
+    }
+
     func testCurrentTimelineLeaseIncludesEveryVolatileDisplay() async throws {
         let store = try FrameStore(directory: directory)
         let durable = HybridDurableRepositoryProbe(
@@ -1172,6 +1231,9 @@ actor HybridDurableRepositoryProbe: HybridDurableRepository {
     private var orderedTimelineContinuation: CheckedContinuation<Void, Never>?
     private var orderedTimelineWaiters: [CheckedContinuation<Void, Never>] = []
     private var orderedTimelineCallCount = 0
+    private var repeatFirstRow = false
+
+    func repeatFirstDurableRow() { repeatFirstRow = true }
     private var durableStorageSnapshotCallCount = 0
 
     init(base: DiskFrameRepository) {
@@ -1192,7 +1254,9 @@ actor HybridDurableRepositoryProbe: HybridDurableRepository {
                 orderedTimelineContinuation = continuation
             }
         }
-        return await base.orderedTimeline()
+        let entries = await base.orderedTimeline()
+        if repeatFirstRow, let first = entries.first { return entries + [first] }
+        return entries
     }
 
     func beginCaptureSession(at startedAt: Date) async throws -> CaptureSession {
