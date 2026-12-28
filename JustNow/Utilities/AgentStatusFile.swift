@@ -17,6 +17,8 @@ nonisolated enum AgentStatusFile {
         let recordingStatuses: [CaptureStatus] = [.active, .starting, .resuming, .restarting]
         let info = Bundle.main.infoDictionary
         let object: [String: Any] = [
+            // Lets the server tell this launch's snapshot from one an earlier launch left.
+            "processIdentifier": Int(ProcessInfo.processInfo.processIdentifier),
             "captureStatus": String(describing: status),
             "recording": recordingStatuses.contains(status),
             "screenRecordingPermission": hasScreenRecordingPermission,

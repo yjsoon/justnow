@@ -24,12 +24,16 @@ MAX_TEXT = 32_000
 MAX_QUERY = 200
 # After Clear History, JustNow waits two seconds for readers before it rewrites a
 # database to scrub the deleted text. A read that outlasts that leaves the text on
-# disk, so every read is cut off sooner.
+# disk, so a read is cut off, and a wait for a lock given up, sooner than that.
+# It narrows the gap and cannot close it: see "Local agent access" in the docs.
 MAX_READ_SECONDS = 1.5
-TOO_SLOW = "JustNow history took too long to read. Narrow the search with since or more specific words."
+TOO_SLOW = "JustNow history took too long to read. Try a more specific search."
+# Revisions whose tool calls this server answers, newest first.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LETTER_OR_DIGIT = re.compile(r"[^\W_]")
-# The unary plus keeps SQLite walking the timestamp index newest-first, so it
-# stops at the limit instead of visiting every frame a common word matches.
+# The unary plus keeps SQLite walking the timestamp index newest-first, so the
+# walk stops at the limit. The MATCH subquery still collects the id of every
+# match for the word before that walk starts, so cost grows with the matches.
 INDEX_MATCH = "+frame_text.frame_id IN (SELECT frame_id FROM frame_text_fts WHERE frame_text_fts MATCH ?)"
 # JustNow deletes a capture from frames.sqlite and its text from text_cache.sqlite
 # in two steps. A failed removal or a crash between them leaves the text behind,
@@ -60,7 +64,9 @@ def read_only_uri(name):
 def connect(name, captures=False):
     """Opens one database, with frames.sqlite attached as `captures` on request."""
     attached = read_only_uri("frames.sqlite") if captures else None
-    database = sqlite3.connect(read_only_uri(name), uri=True, timeout=2)
+    # The lock wait shares the limit: a statement can wait for the second database
+    # while it already holds the first, and the handler below is not called meanwhile.
+    database = sqlite3.connect(read_only_uri(name), uri=True, timeout=MAX_READ_SECONDS)
     try:
         deadline = time.monotonic() + MAX_READ_SECONDS
         database.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
@@ -192,10 +198,10 @@ def read_capture_text(capture_id=None):
     }
 
 
-def app_running():
+def running_pids():
     # Only this user's JustNow: another login's copy records another history.
     command = ["pgrep", "-x", "-U", str(os.getuid()), "JustNow"]
-    return subprocess.run(command, capture_output=True).returncode == 0
+    return {int(pid) for pid in subprocess.run(command, capture_output=True, text=True).stdout.split()}
 
 
 def get_app_status():
@@ -204,6 +210,12 @@ def get_app_status():
     except (OSError, ValueError):
         published = None
     if not isinstance(published, dict):
+        published = {}
+    pids = running_pids()
+    running = bool(pids)
+    publisher = published.get("processIdentifier")
+    if running and (type(publisher) is not int or publisher not in pids):
+        # Left by an earlier launch, or by a build that the running one replaced.
         published = {}
 
     def flag(key, yes, no):
@@ -215,7 +227,6 @@ def get_app_status():
         value = published.get(key)
         return value[:40] if isinstance(value, str) else None
 
-    running = app_running()
     status = {
         "appRunning": running,
         "recording": flag("recording", "on", "off") if running else "off",
@@ -230,8 +241,8 @@ def get_app_status():
             "JustNow has not published a status snapshot. "
             "Values read from it are unknown until the app writes one."
         )
-    elif not running and published.get("recording") is True:
-        status["detail"] = "JustNow is not running, so recording is off."
+    elif not running:
+        status["detail"] = "JustNow is not running, so recording is off. The other values are from its last run."
     return status
 
 
@@ -315,8 +326,9 @@ def call_tool(params):
 
 
 def initialize(params):
+    requested = params.get("protocolVersion")
     return {
-        "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+        "protocolVersion": requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "justnow", "version": "1"},
     }
@@ -339,6 +351,8 @@ def main():
         reply = {"jsonrpc": "2.0", "id": None}
         try:
             message = json.loads(line)
+            if not isinstance(message, dict) or not ("id" in message or "method" in message):
+                raise ValueError("neither a request nor a notification")
             if "id" not in message:
                 continue  # a notification
             reply["id"] = message["id"]

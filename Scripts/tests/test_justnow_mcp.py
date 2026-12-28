@@ -226,22 +226,20 @@ class JustNowMCPTests(unittest.TestCase):
 
     def test_status_reports_unknown_for_missing_or_malformed_values(self):
         status_file = self.root / "agent-status.json"
-        self.addCleanup(setattr, mcp, "app_running", mcp.app_running)
-        mcp.app_running = lambda: True
+        self.addCleanup(setattr, mcp, "running_pids", mcp.running_pids)
+        mcp.running_pids = lambda: {4242}
         status = self.call("get_app_status")
         self.assertEqual(status["recording"], "unknown")
         self.assertIn("has not published", status["detail"])
 
-        status_file.write_text(
-            json.dumps(
-                {
-                    "recording": True,
-                    "screenRecordingPermission": False,
-                    "captureStatus": "starting",
-                    "appVersion": "9.8.7",
-                }
-            )
-        )
+        published = {
+            "processIdentifier": 4242,
+            "recording": True,
+            "screenRecordingPermission": False,
+            "captureStatus": "starting",
+            "appVersion": "9.8.7",
+        }
+        status_file.write_text(json.dumps(published))
         status = self.call("get_app_status")
         self.assertEqual(
             (status["recording"], status["screenRecordingPermission"], status["captureStatus"]),
@@ -250,8 +248,26 @@ class JustNowMCPTests(unittest.TestCase):
         self.assertEqual(status["appVersion"], "9.8.7")
         self.assertNotIn("detail", status)
 
+        # A snapshot another launch left says nothing about the JustNow running now.
+        for earlier in (4241, None, [4242], True):
+            status_file.write_text(json.dumps({**published, "processIdentifier": earlier}))
+            status = self.call("get_app_status")
+            self.assertEqual(
+                (status["appRunning"], status["recording"], status["screenRecordingPermission"]),
+                (True, "unknown", "unknown"),
+            )
+            self.assertIsNone(status["appVersion"])
+            self.assertIn("has not published", status["detail"])
+
         status_file.write_text(
-            json.dumps({"recording": ["on"], "screenRecordingPermission": {"granted": 1}, "captureStatus": 7})
+            json.dumps(
+                {
+                    "processIdentifier": 4242,
+                    "recording": ["on"],
+                    "screenRecordingPermission": {"granted": 1},
+                    "captureStatus": 7,
+                }
+            )
         )
         status = self.call("get_app_status")
         self.assertEqual(
@@ -259,11 +275,11 @@ class JustNowMCPTests(unittest.TestCase):
             ("unknown", "unknown", None),
         )
 
-        mcp.app_running = lambda: False
-        status_file.write_text(json.dumps({"recording": True}))
+        mcp.running_pids = lambda: set()
+        status_file.write_text(json.dumps(published))
         status = self.call("get_app_status")
-        self.assertEqual(status["recording"], "off")
-        self.assertEqual(status["detail"], "JustNow is not running, so recording is off.")
+        self.assertEqual((status["recording"], status["appVersion"]), ("off", "9.8.7"))
+        self.assertIn("JustNow is not running, so recording is off.", status["detail"])
 
     def test_stdio_session_survives_bad_requests(self):
         (self.root / "agent-status.json").write_text('{"recording": ["on"]}')
@@ -283,6 +299,7 @@ class JustNowMCPTests(unittest.TestCase):
             (8, "initialize", 5),
             (9, "tools/call", call("search_screen_history", query="stdio", since="1970-01-01T00:00:00Z")),
             (10, "tools/call", call("search_screen_history", query="東京")),
+            (11, "initialize", {"protocolVersion": "1999-01-01"}),
         ]
         lines = []
         for identifier, method, params in requests:
@@ -294,6 +311,8 @@ class JustNowMCPTests(unittest.TestCase):
             lines.append(message)
         lines = [json.dumps(line, ensure_ascii=False).encode("utf-8") for line in lines]
         lines.insert(3, b"this is not json, nor UTF-8: \xff")
+        # JSON, but neither a request nor a notification.
+        lines += [b"[]", b"{}", b'"note"']
         # The client's locale is not UTF-8. MCP messages still are.
         completed = subprocess.run(
             [sys.executable, str(SCRIPT)],
@@ -304,7 +323,12 @@ class JustNowMCPTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         replies = [json.loads(line) for line in completed.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, 2, None, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(
+            [reply["id"] for reply in replies], [1, 2, None, 3, 4, 5, 6, 7, 8, 9, 10, 11, None, None, None]
+        )
+        self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(replies[11]["result"]["protocolVersion"], mcp.PROTOCOL_VERSIONS[0])
+        self.assertEqual([bad["error"]["code"] for bad in replies[12:]], [-32600] * 3)
         self.assertEqual(
             [tool["name"] for tool in replies[1]["result"]["tools"]],
             ["search_screen_history", "list_recent_captures", "read_capture_text", "get_app_status"],

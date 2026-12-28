@@ -23,8 +23,12 @@ final class AgentStatusFileTests: XCTestCase {
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             XCTAssertEqual(
                 Set(object.keys),
-                ["captureStatus", "recording", "screenRecordingPermission", "updatedAt", "appVersion", "appBuild"]
+                [
+                    "processIdentifier", "captureStatus", "recording", "screenRecordingPermission",
+                    "updatedAt", "appVersion", "appBuild",
+                ]
             )
+            XCTAssertEqual(object["processIdentifier"] as? Int, Int(ProcessInfo.processInfo.processIdentifier))
             XCTAssertEqual(object["captureStatus"] as? String, name)
             XCTAssertEqual(object["recording"] as? Bool, recording, name)
             XCTAssertEqual(object["screenRecordingPermission"] as? Bool, recording, name)
