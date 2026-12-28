@@ -11,10 +11,25 @@
   },
   "releases": [
     {
+      "tag": "v1.5.11",
+      "version": "1.5.11",
+      "published_at": "2026-12-25",
+      "status": "Current public build",
+      "notes": [
+        "Start capturing sooner after launch with a long history. JustNow now checks only the start of each saved frame when it opens, and does its startup tidying once instead of several times, so with 10,000 saved frames it is ready about four times sooner.",
+        "Use less processor time while capturing. JustNow compares screens without converting every pixel's colour first, and when the screen hasn't changed it reuses the previous image instead of saving a new copy.",
+        "Find accented and non-Latin words much faster with a long history. With 100,000 saved frames, searches such as \"café\", Cyrillic or Chinese and Japanese text usually finish in under a second, and in under two seconds when most of the history is in that script, where they took 10 to 17 seconds. Results are the same as before.",
+        "Show search results faster with a long history. Typing a word into search now takes about a tenth of the time it did, and a search for a whole word finishes in a few thousandths of a second even with 100,000 saved frames. Results are the same as before.",
+        "Add a Faster search option under Storage in Settings > Capture. It shows results for the first one or two letters of a search several times sooner with a long history, and uses about a quarter more disk space for search data. It is off by default. Search keeps working while JustNow prepares it in the background, and turning it off frees the space.",
+        "Scrub through rewind smoothly with large or high-resolution screens. On a 5K display, rewind no longer stalls for up to a tenth of a second at each step while it draws the next moment, and it uses less memory while you scrub.",
+        "Shorten the wording in Settings, rewind and alerts. Settings keeps only the notes that matter, such as privacy and what you lose on quit, rewind's empty states drop their second line, and alerts say what they need in one or two sentences."
+      ]
+    },
+    {
       "tag": "v1.5.10",
       "version": "1.5.10",
       "published_at": "2026-12-03",
-      "status": "Current public build",
+      "status": "Previous release",
       "notes": [
         "Stop drawing a blue focus box around the rewind timeline. It could appear when rewind opened or after clicking the timeline; the arrow keys and other shortcuts work as before."
       ]

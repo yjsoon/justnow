@@ -60,6 +60,7 @@ actor FrameStore {
         let database: FrameDatabase
         let storeID: String
         let migratedThisLaunch: Bool
+        let framesDirectoryReconciled: Bool
     }
 
     private struct LegacyManifestPayload {
@@ -74,6 +75,8 @@ actor FrameStore {
     private static let migratedManifestFilename = "manifest.json.migrated"
     private static let recoveryDirectoryName = "recovery"
     private static let lockFilename = ".store.lock"
+    /// Enough of a payload for ImageIO to parse a JPEG header at startup.
+    private static let payloadHeaderProbeLength = 64 * 1024
 
     private let fileManager = FileManager.default
     private let storageURL: URL
@@ -86,6 +89,9 @@ actor FrameStore {
     private let storeLock: FrameStoreLock
     private let database: FrameDatabase
     private let storeID: String
+    /// True when opening checked every row's payload and every file in the
+    /// frames directory, so an immediate `cleanupOrphans` would find nothing.
+    nonisolated let framesDirectoryReconciledAtOpen: Bool
     private let screenshotsDirectory: URL?
     private let clearPayloadRemoval: FrameStoreClearPayloadRemoval?
     private let promotionPayloadDidWrite: FrameStorePromotionPayloadDidWrite?
@@ -164,6 +170,7 @@ actor FrameStore {
         )
         database = prepared.database
         storeID = prepared.storeID
+        framesDirectoryReconciledAtOpen = prepared.framesDirectoryReconciled
 
         try Self.finaliseLegacyManifestBackupIfNeeded(
             fileManager: fileManager,
@@ -982,17 +989,22 @@ actor FrameStore {
 
         var database: FrameDatabase
         var openedDatabase: FrameDatabase?
+        var probedRows: [FrameMetadata]?
         do {
+            // Opening validates the schema and decodes the whole timeline.
             let candidate = try FrameDatabase(
                 url: databaseURL,
                 durableCommitHook: durableCommitHook
             )
             openedDatabase = candidate
             _ = try candidate.deleteFramesWithUnusableFilenames()
-            _ = try candidate.allMetadata()
-            _ = try candidate.allTimelineEntries()
+            // Decoding every row here, inside the corruption handler, moves a
+            // damaged database to recovery instead of failing launch. The
+            // rows are then reused to reconcile the frames directory.
+            probedRows = try candidate.allMetadata()
             database = candidate
         } catch {
+            probedRows = nil
             openedDatabase?.close()
             // A busy/full/unavailable database, or a newer schema, does not
             // prove damaged history. Leave its files in place so startup can
@@ -1040,15 +1052,21 @@ actor FrameStore {
                         reason: "unexpected-legacy-manifest",
                         items: [manifestURL]
                     )
-                    try reconcileOwnedFramesDirectory(
+                    let reconciled = try reconcileOwnedFramesDirectory(
                         fileManager: fileManager,
                         database: database,
+                        rows: probedRows,
                         framesURL: framesURL,
                         markerURL: markerURL,
                         recoveryURL: recoveryURL,
                         storeID: storeID
                     )
-                    return PreparedStore(database: database, storeID: storeID, migratedThisLaunch: false)
+                    return PreparedStore(
+                        database: database,
+                        storeID: storeID,
+                        migratedThisLaunch: false,
+                        framesDirectoryReconciled: reconciled
+                    )
                 }
 
                 let payload = try decodeLegacyManifest(at: manifestURL)
@@ -1080,23 +1098,31 @@ actor FrameStore {
                 storeID = try database.storeID
                 try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
                 try writeStoreMarker(storeID, to: markerURL)
-                return PreparedStore(database: database, storeID: storeID, migratedThisLaunch: false)
+                return PreparedStore(
+                    database: database,
+                    storeID: storeID,
+                    migratedThisLaunch: false,
+                    framesDirectoryReconciled: false
+                )
             }
         }
 
-        try reconcileOwnedFramesDirectory(
+        // Opening `FrameDatabase` ran `quick_check` on this connection. The
+        // legacy import changes rows, so only then are they read again.
+        let reconciled = try reconcileOwnedFramesDirectory(
             fileManager: fileManager,
             database: database,
+            rows: migratedThisLaunch ? nil : probedRows,
             framesURL: framesURL,
             markerURL: markerURL,
             recoveryURL: recoveryURL,
             storeID: storeID
         )
-        try database.quickCheck()
         return PreparedStore(
             database: database,
             storeID: storeID,
-            migratedThisLaunch: migratedThisLaunch
+            migratedThisLaunch: migratedThisLaunch,
+            framesDirectoryReconciled: reconciled
         )
     }
 
@@ -1210,18 +1236,21 @@ actor FrameStore {
         }
     }
 
+    /// Returns true when every row and file was checked, and false when the
+    /// whole directory was moved aside and rows may now lack payloads.
     private static func reconcileOwnedFramesDirectory(
         fileManager: FileManager,
         database: FrameDatabase,
+        rows knownRows: [FrameMetadata]?,
         framesURL: URL,
         markerURL: URL,
         recoveryURL: URL,
         storeID: String
-    ) throws {
+    ) throws -> Bool {
         try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
         let marker = try readStoreMarker(at: markerURL)
         let files = try payloadFiles(fileManager: fileManager, framesURL: framesURL, markerURL: markerURL)
-        let rows = try database.allMetadata()
+        let rows = try knownRows ?? database.allMetadata()
         if marker == storeID || (marker == nil && !rows.isEmpty) || (marker == nil && files.isEmpty) {
             var unusableFrameIDs = Set<UUID>()
             var unusableFiles: [URL] = []
@@ -1238,9 +1267,24 @@ actor FrameStore {
 
                 let payloadIsValid: Bool
                 do {
-                    let data = try FrameStoreFile.readRegularFile(at: payloadURL)
-                    payloadIsValid = Int64(data.count) == metadata.fileSize
-                        && ImageEncoder.cgImage(from: data) != nil
+                    // Check the length, then the JPEG header from the first
+                    // bytes, so startup does not read every byte of history.
+                    // Only a prefix that cannot decide reads the whole file.
+                    let head = try FrameStoreFile.readRegularFilePrefix(
+                        at: payloadURL,
+                        maxLength: payloadHeaderProbeLength
+                    )
+                    if head.fileSize != metadata.fileSize {
+                        payloadIsValid = false
+                    } else if ImageEncoder.cgImage(from: head.prefix) != nil {
+                        payloadIsValid = true
+                    } else if Int64(head.prefix.count) == head.fileSize {
+                        payloadIsValid = false
+                    } else {
+                        let data = try FrameStoreFile.readRegularFile(at: payloadURL)
+                        payloadIsValid = Int64(data.count) == metadata.fileSize
+                            && ImageEncoder.cgImage(from: data) != nil
+                    }
                 } catch {
                     payloadIsValid = false
                 }
@@ -1268,7 +1312,8 @@ actor FrameStore {
 
             let usableRows = rows.filter { !unusableFrameIDs.contains($0.id) }
             let knownFiles = Set(usableRows.flatMap { [$0.filename.rawValue, $0.thumbnailFilename.rawValue] })
-            let remainingFiles = try payloadFiles(
+            // Only quarantine changes the directory since it was listed.
+            let remainingFiles = unusableFiles.isEmpty ? files : try payloadFiles(
                 fileManager: fileManager,
                 framesURL: framesURL,
                 markerURL: markerURL
@@ -1285,7 +1330,7 @@ actor FrameStore {
             if marker != storeID {
                 try writeStoreMarker(storeID, to: markerURL)
             }
-            return
+            return true
         }
 
         _ = try createRecoveryBundle(
@@ -1296,6 +1341,7 @@ actor FrameStore {
         )
         try fileManager.createDirectory(at: framesURL, withIntermediateDirectories: true)
         try writeStoreMarker(storeID, to: markerURL)
+        return false
     }
 
     private static func readStoreMarker(at markerURL: URL) throws -> String? {
@@ -1340,8 +1386,12 @@ actor FrameStore {
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: []
         ).filter { url in
+            // The listing prefetched these, so no second `lstat` per file.
+            // Like `lstat`, they describe a symlink itself, not its target.
             guard url.lastPathComponent != markerURL.lastPathComponent,
-                  FrameStoreFile.isRegularFile(at: url) else {
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
                 return false
             }
             return true
@@ -1525,5 +1575,35 @@ nonisolated enum FrameStoreFile {
 
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         return try handle.readToEnd() ?? Data()
+    }
+
+    /// Reads at most `maxLength` bytes from the start of a regular file and
+    /// returns them with the file's size. Read errors throw.
+    static func readRegularFilePrefix(at url: URL, maxLength: Int) throws -> (prefix: Data, fileSize: Int64) {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        defer { Darwin.close(descriptor) }
+
+        var fileStatus = stat()
+        guard fstat(descriptor, &fileStatus) == 0,
+              fileStatus.st_mode & S_IFMT == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+
+        var prefix = Data(count: Int(min(Int64(maxLength), fileStatus.st_size)))
+        var filled = 0
+        while filled < prefix.count {
+            let count = prefix.withUnsafeMutableBytes { buffer in
+                pread(descriptor, buffer.baseAddress! + filled, buffer.count - filled, off_t(filled))
+            }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            filled += count
+        }
+        return (prefix, fileStatus.st_size)
     }
 }

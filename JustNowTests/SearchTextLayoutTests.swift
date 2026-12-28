@@ -62,7 +62,7 @@ final class SearchTextLayoutTests: XCTestCase {
             let id = UUID()
             let text = words.joined(separator: " ")
             await cache.setText(text, for: id, timestamp: Date())
-            let results = try await cache.searchFrameIDs(matching: query, limit: 10)
+            let results = try await cache.searchFrameIDs(matching: query)
             XCTAssertTrue(results.contains(id))
 
             let layout = SearchTextLayout(lines: [SearchTextLine(
@@ -175,7 +175,7 @@ final class SearchTextLayoutTests: XCTestCase {
         for (index, pair) in cases.enumerated() {
             let id = UUID()
             await cache.setText(pair.text, for: id, timestamp: Date().addingTimeInterval(Double(index)))
-            let matches = try await cache.searchFrameIDs(matching: pair.query, limit: 20)
+            let matches = try await cache.searchFrameIDs(matching: pair.query)
             if matches.contains(id) {
                 let words = pair.text.split(separator: " ").enumerated().map { wordIndex, token in
                     SearchTextWord(
@@ -247,7 +247,7 @@ final class SearchTextLayoutTests: XCTestCase {
                 queryAtoms[Int(rng.next() % UInt64(queryAtoms.count))]
             }.joined(separator: " ")
 
-            let matchedIDs = try await cache.searchFrameIDs(matching: query, limit: 50)
+            let matchedIDs = try await cache.searchFrameIDs(matching: query)
             for id in matchedIDs {
                 let doc = try XCTUnwrap(byID[id])
                 let rects = doc.layout.highlightRects(matching: query)
@@ -269,7 +269,7 @@ final class SearchTextLayoutTests: XCTestCase {
         let fullwidthID = UUID()
         await cache.setText("!", for: asciiID, timestamp: Date())
         await cache.setText("！", for: fullwidthID, timestamp: Date())
-        let matched = try await cache.searchFrameIDs(matching: "!", limit: 10)
+        let matched = try await cache.searchFrameIDs(matching: "!")
         XCTAssertEqual(matched, [asciiID])
 
         let asciiRect = CGRect(x: 0.1, y: 0.2, width: 0.2, height: 0.1)
@@ -291,7 +291,7 @@ final class SearchTextLayoutTests: XCTestCase {
 
         let id = UUID()
         await cache.setText("a\u{0305}bc", for: id, timestamp: Date())
-        let matched = try await cache.searchFrameIDs(matching: "bc", limit: 10)
+        let matched = try await cache.searchFrameIDs(matching: "bc")
         XCTAssertTrue(matched.contains(id))
 
         let combiningRect = CGRect(x: 0.1, y: 0.3, width: 0.4, height: 0.1)

@@ -81,6 +81,45 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(buffer.getTimelineEntries().count, 1)
     }
 
+    private let previewBounds = CGSize(width: 32, height: 32)
+
+    func testPreviewIsDecodedToFitItsBoundsWhileFullImageKeepsSourcePixels() async throws {
+        let image = try XCTUnwrap(TestImageFactory.makeImage(width: 400, height: 100) { x, _ in
+            x < 200 ? (240, 20, 20) : (20, 20, 240)
+        })
+        let frame = StoredFrame(id: UUID(), timestamp: Date(), hash: 1, displayID: nil, displayName: nil)
+        let repository = FrameRepositoryProbe(
+            frames: [frame],
+            image: image,
+            exportedURL: directory.appendingPathComponent("export.jpg")
+        )
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository
+        )
+
+        // Width-limited: 400x100 into 150x150 keeps the 4:1 aspect.
+        let preview = try await buffer.getPreviewImage(
+            for: frame,
+            fittingPixelSize: CGSize(width: 150, height: 150)
+        )
+        XCTAssertEqual(preview.width, 150)
+        XCTAssertEqual(preview.height, 38)
+        // Larger bounds never upscale.
+        let unscaled = try await buffer.getPreviewImage(
+            for: frame,
+            fittingPixelSize: CGSize(width: 1_000, height: 1_000)
+        )
+        XCTAssertEqual(unscaled.width, 400)
+        XCTAssertEqual(unscaled.height, 100)
+        // Text grab, crops and OCR need source pixels, not the preview.
+        let full = try await buffer.getFullImage(for: frame)
+        XCTAssertEqual(full.width, 400)
+        XCTAssertEqual(full.height, 100)
+    }
+
     func testCriticalPressureClearsDecodedCacheWithoutFlushingOrWritingTextCache() async throws {
         let image = try makeStructuredImage(seed: 901)
         let frame = StoredFrame(
@@ -103,13 +142,13 @@ final class FrameBufferTests: XCTestCase {
         )
         let baselineTextWrites = await buffer.textCache.mutationTransactionCountForTesting()
 
-        _ = try await buffer.getFullImage(for: frame)
-        _ = try await buffer.getFullImage(for: frame)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         let initialFullImageRequests = await repository.fullImageRequests()
         XCTAssertEqual(initialFullImageRequests.count, 1)
 
         _ = await buffer.respondToMemoryPressure(.critical)
-        _ = try await buffer.getFullImage(for: frame)
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
 
         let finalTextWrites = await buffer.textCache.mutationTransactionCountForTesting()
         let fullImageRequests = await repository.fullImageRequests()
@@ -142,16 +181,55 @@ final class FrameBufferTests: XCTestCase {
         )
 
         let firstLoad = Task { @MainActor in
-            try? await buffer.getFullImage(for: frame)
+            try? await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         }
         await repository.waitForFullImageInvocation()
         _ = await buffer.respondToMemoryPressure(.critical)
         await repository.resumeSuspendedFullImage()
-        _ = await firstLoad.value
-        _ = try await buffer.getFullImage(for: frame)
+        let cancelledLoad = await firstLoad.value
+        XCTAssertNil(cancelledLoad, "Pressure must cancel the in-flight preview")
+        let requestsBeforeReload = await repository.fullImageRequests()
+        XCTAssertEqual(requestsBeforeReload, [frame.id], "A load cancelled by pressure must not be retried")
 
+        _ = try await buffer.getPreviewImage(for: frame, fittingPixelSize: previewBounds)
         let requests = await repository.fullImageRequests()
         XCTAssertEqual(requests, [frame.id, frame.id])
+    }
+
+    func testCriticalPressureStopsPrefetchFromRefillingCache() async throws {
+        let image = try makeStructuredImage(seed: 906)
+        let frames = (0..<3).map { index in
+            StoredFrame(
+                id: UUID(),
+                timestamp: Date(timeIntervalSince1970: TimeInterval(index)),
+                hash: UInt64(906 + index),
+                displayID: nil,
+                displayName: nil
+            )
+        }
+        let repository = FrameRepositoryProbe(
+            frames: frames,
+            image: image,
+            exportedURL: directory.appendingPathComponent("export.jpg"),
+            suspendFirstFullImage: true
+        )
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository
+        )
+
+        let prefetch = Task {
+            await buffer.prefetchPreviewImages(for: frames, keeping: nil, fittingPixelSize: previewBounds)
+        }
+        await repository.waitForFullImageInvocation()
+        _ = await buffer.respondToMemoryPressure(.critical)
+        await repository.resumeSuspendedFullImage()
+        await prefetch.value
+
+        let requests = await repository.fullImageRequests()
+        XCTAssertEqual(requests, [frames[0].id], "Prefetch must stop once pressure invalidates the cache")
     }
 
     func testSuspendedPressureEffectsReturningAfterSuccessfulClearAreDiscarded() async throws {
@@ -306,6 +384,90 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(statistics.durableFrameCount, 1)
         XCTAssertGreaterThan(statistics.durableJPEGPayloadBytes, 0)
         XCTAssertEqual(statistics.volatileObservationCount, 2)
+    }
+
+    func testHybridUnchangedPixelsReuseEachDisplaysJPEGAndAnyPixelChangeIsEncoded() async throws {
+        func screen(changedPixel: (x: Int, y: Int)? = nil) throws -> CGImage {
+            try XCTUnwrap(TestImageFactory.makeImage(width: 70, height: 40) { x, y in
+                if let changedPixel, changedPixel == (x, y) { return (201, 13, 77) }
+                return (UInt8(x * 3 % 256), UInt8(y * 5 % 256), UInt8((x ^ y) % 256))
+            })
+        }
+        let encoder = SequencedJPEGEncoderProbe(data: (1...8).map { Data(repeating: UInt8($0), count: 16) })
+        let store = try FrameStore(directory: directory)
+        let repository = HybridFrameRepository(frameStore: store, byteCap: 1_000)
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            frameRepository: repository,
+            historyStorageMode: .hybridRAM(byteCap: 1_000),
+            jpegEncoder: FrameJPEGEncoder { image, quality in
+                encoder.encode(image: image, quality: quality)
+            }
+        )
+        let base = Date()
+        try await buffer.beginCaptureSession(at: base)
+        let first = DisplayInfo(id: UUID(), displayID: 1, name: "First")
+        let second = DisplayInfo(id: UUID(), displayID: 2, name: "Second")
+
+        // Each capture is a new image, as from ScreenCaptureKit. Interleaved
+        // displays must not overwrite each other's previous frame.
+        await buffer.addFrameSync(try screen(), timestamp: base, display: first)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.1), display: second)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.25), display: first)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.35), display: second)
+        XCTAssertEqual(encoder.invocationCount, 2)
+
+        await buffer.addFrameSync(
+            try screen(changedPixel: (x: 67, y: 21)),
+            timestamp: base.addingTimeInterval(0.5),
+            display: first
+        )
+        XCTAssertEqual(encoder.invocationCount, 3, "A single changed pixel must be encoded and stored")
+
+        let entries = buffer.getTimelineEntries()
+        let firstSpans = entries.filter { $0.span.displayID == first.id }
+        let secondSpans = entries.filter { $0.span.displayID == second.id }
+        XCTAssertEqual(firstSpans.map(\.span.observationCount).sorted(), [1, 2])
+        XCTAssertEqual(secondSpans.map(\.span.observationCount), [2])
+
+        // Pressure and the end of a session drop the retained captures, so
+        // the next one encodes again.
+        _ = await buffer.respondToMemoryPressure(.warning)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.6), display: second)
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(0.7), display: second)
+        XCTAssertEqual(encoder.invocationCount, 4)
+        try await buffer.endCaptureSession(reason: .paused)
+        try await buffer.beginCaptureSession(at: base.addingTimeInterval(1))
+        await buffer.addFrameSync(try screen(), timestamp: base.addingTimeInterval(1.1), display: second)
+        XCTAssertEqual(encoder.invocationCount, 5)
+    }
+
+    func testAllDiskEncodesEveryAdmittedCaptureEvenWhenUnchanged() async throws {
+        let jpeg = try XCTUnwrap(ImageEncoder.jpegData(from: try makeStructuredImage(seed: 711), quality: 0.8))
+        let encoder = SequencedJPEGEncoderProbe(data: [jpeg])
+        let buffer = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .allDisk,
+            jpegEncoder: FrameJPEGEncoder { image, quality in
+                encoder.encode(image: image, quality: quality)
+            }
+        )
+        let base = Date()
+        try await buffer.beginCaptureSession(at: base)
+        let spacing = DuplicateFramePolicy.standard.minimumSpacing + 1
+
+        await buffer.addFrameSync(try makeStructuredImage(seed: 711), timestamp: base, display: nil)
+        await buffer.addFrameSync(
+            try makeStructuredImage(seed: 711),
+            timestamp: base.addingTimeInterval(spacing),
+            display: nil
+        )
+
+        XCTAssertEqual(encoder.invocationCount, 2)
     }
 
     func testHybridExactDuplicatesAvoidDurableAndTextCacheWritesBetweenAnchors() async throws {
@@ -613,7 +775,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(finalWrites, baselineWrites + 1)
         let hits = try await buffer.textCache.searchFrameIDs(
             matching: "checkpoint",
-            limit: 10,
             since: base.addingTimeInterval(34)
         )
         XCTAssertEqual(hits, [promoted.frame.id])
@@ -652,7 +813,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(finalWrites, baselineWrites + 1)
         let hits = try await buffer.textCache.searchFrameIDs(
             matching: "promotion",
-            limit: 10,
             since: base.addingTimeInterval(4)
         )
         XCTAssertEqual(hits, [volatile.frame.id])
@@ -798,7 +958,7 @@ final class FrameBufferTests: XCTestCase {
 
         XCTAssertEqual(buffer.getFrames(), [first, second])
 
-        await buffer.prefetchFullImages(for: [second])
+        await buffer.prefetchPreviewImages(for: [second], keeping: nil, fittingPixelSize: previewBounds)
         let fullImageRequests = await repository.fullImageRequests()
         XCTAssertEqual(fullImageRequests, [second.id])
 
@@ -942,7 +1102,6 @@ final class FrameBufferTests: XCTestCase {
         )
         let recentHits = try await buffer.textCache.searchFrameIDs(
             matching: "first OCR",
-            limit: 10,
             since: base.addingTimeInterval(4)
         )
         XCTAssertTrue(cached)
@@ -1081,7 +1240,7 @@ final class FrameBufferTests: XCTestCase {
                 words: []
             )
         ])
-        let originalHits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+        let originalHits = try await cache.searchFrameIDs(matching: "anchor")
         XCTAssertEqual(originalHits, [frame.id])
 
         // Hold the real cache actor in a query so the writer can pass its
@@ -1123,7 +1282,7 @@ final class FrameBufferTests: XCTestCase {
         }
         defer { Task { await cache.setQueryProgressHookForTesting(nil) } }
         let blockedQuery = Task {
-            try await cache.searchFrameIDs(matching: "京都", limit: 10)
+            try await cache.searchFrameIDs(matching: "京都")
         }
         await fulfillment(of: [queryEntered], timeout: 2)
 
@@ -1166,19 +1325,19 @@ final class FrameBufferTests: XCTestCase {
 
         XCTAssertFalse(published, "A cancelled or pruning-fenced caller must not publish its result")
         XCTAssertTrue(buffer.containsFrame(id: frame.id))
-        let hits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+        let hits = try await cache.searchFrameIDs(matching: "anchor")
         let restoredLayout = await cache.getSearchLayout(for: frame.id)
         XCTAssertEqual(hits, [frame.id], "Cancellation or provisional pruning must not delete a current frame's index")
         XCTAssertEqual(restoredLayout?.lines.first?.text, writeLayout ? "anchor refreshed" : "anchor original")
         if !writeLayout {
-            let refreshedHits = try await cache.searchFrameIDs(matching: "refreshed", limit: 10)
+            let refreshedHits = try await cache.searchFrameIDs(matching: "refreshed")
             XCTAssertEqual(refreshedHits, [frame.id], "The queued write must have committed")
         }
         if let repository = pruningRepository {
             await repository.resumeSuspendedPrune()
             await pendingPrune?.value
             XCTAssertEqual(buffer.getTimelineEntries().map(\.span.id), [try XCTUnwrap(retainedSpanID)])
-            let retainedHits = try await cache.searchFrameIDs(matching: "anchor", limit: 10)
+            let retainedHits = try await cache.searchFrameIDs(matching: "anchor")
             XCTAssertEqual(retainedHits, [frame.id])
         }
     }
@@ -2115,7 +2274,7 @@ final class FrameBufferTests: XCTestCase {
         let oldEntry = try XCTUnwrap(buffer.getTimelineEntries().only)
         let cached = await buffer.cacheOCRTextIfCurrent("phantom synthetic OCR", for: oldEntry.frame)
         XCTAssertTrue(cached)
-        _ = try await buffer.getFullImage(for: oldEntry.frame)
+        _ = try await buffer.getPreviewImage(for: oldEntry.frame, fittingPixelSize: previewBounds)
         let metadata = await store.getAllMetadata()
         let oldMetadata = try XCTUnwrap(metadata.only)
         XCTAssertEqual(oldMetadata.id, oldEntry.frame.id)
@@ -2158,12 +2317,12 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertFalse(buffer.containsFrame(id: oldEntry.frame.id))
         let oldTextCached = await buffer.textCache.hasCachedText(for: oldEntry.frame.id)
         XCTAssertFalse(oldTextCached, "Committed payload removal must evict the OCR row")
-        let oldMatches = try await buffer.textCache.searchFrameIDs(matching: "phantom", limit: 10)
+        let oldMatches = try await buffer.textCache.searchFrameIDs(matching: "phantom")
         XCTAssertTrue(oldMatches.isEmpty)
         let staleWriteAccepted = await buffer.cacheOCRTextIfCurrent("phantom stale write", for: oldEntry.frame)
         XCTAssertFalse(staleWriteAccepted)
         do {
-            _ = try await buffer.getFullImage(for: oldEntry.frame)
+            _ = try await buffer.getPreviewImage(for: oldEntry.frame, fittingPixelSize: previewBounds)
             XCTFail("Deleted identity must not remain readable from the decoded-image cache")
         } catch {
             // The unlinked payload cannot be loaded once its cached image is evicted.
@@ -2177,7 +2336,7 @@ final class FrameBufferTests: XCTestCase {
             )
             XCTAssertTrue(replacementCached)
             let replacementMatches = try await buffer.textCache.searchFrameIDs(
-                matching: "replacement", limit: 10
+                matching: "replacement"
             )
             XCTAssertEqual(replacementMatches, [replacement.frame.id])
         }
@@ -2234,7 +2393,6 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(reopened.knownDisplays().map(\.name), ["A", "B"])
         let matches = try await reopened.textCache.searchFrameIDs(
             matching: "logical recency",
-            limit: 10,
             since: base.addingTimeInterval(1.5)
         )
         XCTAssertEqual(matches, [frameAID])
@@ -2281,6 +2439,29 @@ final class FrameBufferTests: XCTestCase {
 
         XCTAssertEqual(reopened.getTimelineEntries().map(\.span.id), liveTimelineIDs)
         XCTAssertEqual(reopened.getFrames().map(\.id), liveFrameIDs)
+    }
+
+    func testReopenWithForeignFramesDirectoryLoadsNoPhantomFrames() async throws {
+        do {
+            let buffer = try await makeBuffer()
+            await buffer.addFrameSync(try makeStructuredImage(seed: 1), timestamp: Date(), display: nil)
+            XCTAssertEqual(buffer.frameCount, 1)
+            try await buffer.endCaptureSession(reason: .termination)
+            await buffer.flushCaches()
+        }
+        // A frames directory owned by another store is moved to recovery
+        // whole, leaving this store's rows without payloads.
+        try Data("another-store\n".utf8).write(to: FrameStore.ownedStoreMarkerURL(in: directory))
+
+        let reopened = try await FrameBuffer(
+            retentionPolicy: .default24Hours,
+            storageDirectory: directory,
+            diagnosticsLog: nil,
+            historyStorageMode: .allDisk
+        )
+
+        XCTAssertEqual(reopened.frameCount, 0)
+        XCTAssertTrue(reopened.getTimelineEntries().isEmpty)
     }
 
     func testClearEmptiesBufferAndDiskAndStaysUsable() async throws {
@@ -2432,8 +2613,7 @@ final class FrameBufferTests: XCTestCase {
         XCTAssertEqual(reopened.getFrames().map(\.id), [frame.id])
         let hasCachedText = await reopened.textCache.hasCachedText(for: frame.id)
         let searchMatches = try await reopened.textCache.searchFrameIDs(
-            matching: "preserved legacy",
-            limit: 10
+            matching: "preserved legacy"
         )
         XCTAssertTrue(hasCachedText)
         XCTAssertEqual(searchMatches, [frame.id])

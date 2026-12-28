@@ -72,7 +72,7 @@ struct ScreenshotSaveLocationSettingsSection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     if overrideURL != nil && !isUsingOverride(resolvedURL: resolvedURL) {
-                        Text("The selected custom folder is unavailable, so JustNow is using the folder shown above.")
+                        Text("Your chosen folder is unavailable, so JustNow is saving to the folder above.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
@@ -105,24 +105,6 @@ struct ScreenshotSaveLocationSettingsSection: View {
                     }
                 }
             Toggle("Play sound when saving screenshot", isOn: $saveScreenshotSoundEnabled)
-
-            Text(captionText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var captionText: String {
-        switch (saveToFolder, saveToClipboard) {
-        case (true, true):
-            return "Full-frame screenshots and screenshot drags in rewind both save the screenshot to the folder above and copy it to your clipboard."
-        case (true, false):
-            return "Full-frame screenshots and screenshot drags in rewind save the screenshot to your override if it's set, otherwise to the macOS system screenshot folder, otherwise to your Desktop."
-        case (false, true):
-            return "Full-frame screenshots and screenshot drags in rewind copy the screenshot to your clipboard. No file is written to disk."
-        case (false, false):
-            return ""
         }
     }
 

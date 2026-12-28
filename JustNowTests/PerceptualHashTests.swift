@@ -71,6 +71,28 @@ final class PerceptualHashTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(PerceptualHash.hammingDistance(leftHash, rightHash), 32)
     }
 
+    /// The hash must read pixels in the image's own colour space. Converting to
+    /// another space (such as DeviceGray) makes CoreGraphics colour-convert the
+    /// whole full-resolution capture before downsampling, 10-40 ms per frame.
+    /// The same bytes tagged sRGB and linear sRGB hash the same only when no
+    /// conversion happens: converted, the linear tag lifts the 150 block above
+    /// the mean.
+    func testHashIgnoresColorSpaceTagOfIdenticalPixels() async throws {
+        let image = try XCTUnwrap(
+            TestImageFactory.makeImage(width: 64, height: 64) { x, y in
+                if x < 32 { return (255, 255, 255) }
+                return y < 32 ? (0, 0, 0) : (150, 150, 150)
+            }
+        )
+        let sRGB = try XCTUnwrap(image.copy(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!))
+        let linear = try XCTUnwrap(image.copy(colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!))
+
+        let sRGBHash = await PerceptualHash.compute(from: sRGB)
+        let linearHash = await PerceptualHash.compute(from: linear)
+
+        XCTAssertEqual(sRGBHash, linearHash)
+    }
+
     func testHammingDistanceBasics() {
         XCTAssertEqual(PerceptualHash.hammingDistance(0, 0), 0)
         XCTAssertEqual(PerceptualHash.hammingDistance(.max, .max), 0)
