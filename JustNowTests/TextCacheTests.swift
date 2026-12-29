@@ -1127,6 +1127,76 @@ final class TextCacheTests: XCTestCase {
         XCTAssertNil(layout)
     }
 
+    /// Another process, such as the local MCP server, can still be reading
+    /// when history is cleared. The clear then cannot empty the WAL, and the
+    /// cleared text stays on disk until a later attempt gets through.
+    func testClearBlockedByAReaderIsRetriedUntilNoClearedTextIsOnDisk() async throws {
+        let marker = "zqxheldmarker2718"
+        let pendingStep = "SELECT step FROM pending_cleanup;"
+        let cache = TextCache(directory: directory)
+        for index in 0..<20 {
+            await cache.setText("\(marker) row \(index)", for: UUID())
+        }
+        await cache.setSearchLayout(makeLayout(), for: UUID())
+
+        // Held for longer than the two seconds the cache waits for readers.
+        let reader = try HeldSQLiteReader(databaseURL: databaseURL, sql: "SELECT text FROM frame_text;")
+        try await cache.clear()
+
+        let count = await cache.count
+        XCTAssertEqual(count, 0)
+        // The rewrite got through; only the truncation is outstanding.
+        XCTAssertEqual(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL), "truncate")
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL).isEmpty)
+
+        // A periodic retry while the reader is still there leaves the request in place.
+        await cache.finishPendingCleanup(lockWaitMilliseconds: 250)
+        XCTAssertEqual(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL), "truncate")
+
+        reader.release()
+        // The reader going away removes nothing by itself, here or after a restart.
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL).isEmpty)
+        let killedDirectory = try SQLiteStoreFiles.killedAppCopy(of: directory)
+        defer { try? FileManager.default.removeItem(at: killedDirectory) }
+        let killedDatabaseURL = killedDirectory.appendingPathComponent("text_cache.sqlite")
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: killedDatabaseURL).isEmpty)
+
+        await cache.finishPendingCleanup(lockWaitMilliseconds: 250)
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL), [])
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), 0)
+
+        // The cache still takes and finds new text, and with nothing pending
+        // a retry leaves the log alone.
+        let freshID = UUID()
+        await cache.setText("fresh words after cleanup", for: freshID)
+        let hits = try await cache.searchFrameIDs(matching: "fresh")
+        XCTAssertEqual(hits, [freshID])
+        let logBytes = SQLiteStoreFiles.walByteCount(databaseURL: databaseURL)
+        XCTAssertGreaterThan(logBytes, 0)
+        await cache.finishPendingCleanup()
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), logBytes)
+
+        // A clear that nothing blocks leaves no request behind.
+        try await cache.clear()
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), 0)
+
+        // Restart: the next launch finishes the cleanup the killed app left.
+        let reopened = TextCache(directory: killedDirectory)
+        var waits = 0
+        while try SQLiteStoreFiles.text(pendingStep, databaseURL: killedDatabaseURL) != nil, waits < 100 {
+            try await Task.sleep(for: .milliseconds(50))
+            waits += 1
+        }
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: killedDatabaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.filesContaining(marker, databaseURL: killedDatabaseURL), [])
+        let reopenedID = UUID()
+        await reopened.setText("fresh words after restart", for: reopenedID)
+        let reopenedHits = try await reopened.searchFrameIDs(matching: "restart")
+        XCTAssertEqual(reopenedHits, [reopenedID])
+    }
+
     func testClearFailureIsReportedAndLaterRetryIsVerified() async throws {
         final class FailureState: @unchecked Sendable {
             private let lock = NSLock()

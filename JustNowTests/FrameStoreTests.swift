@@ -1152,6 +1152,82 @@ final class FrameStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: FrameStore.migratedManifestURL(in: directory).path))
     }
 
+    /// Another process, such as the local MCP server, can still be reading
+    /// when history is cleared. The clear then cannot empty the WAL, and the
+    /// cleared rows stay on disk until a later attempt gets through.
+    func testClearBlockedByAReaderIsRetriedUntilNoClearedRowIsOnDisk() async throws {
+        let marker = "zqxheldmarker2718"
+        let pendingStep = "SELECT value FROM store_meta WHERE key = 'pending_cleanup';"
+        let databaseURL = directory.appendingPathComponent("frames.sqlite")
+        let store = try FrameStore(directory: directory)
+        let captureStart = Date()
+        _ = try await store.beginCaptureSession(at: captureStart)
+        for hash in 1...3 {
+            _ = try await store.recordTestCapture(
+                makeImage(), timestamp: captureStart, hash: UInt64(hash), displayName: "\(marker) display"
+            )
+        }
+
+        // Held for longer than the five seconds the store waits for readers.
+        let reader = try HeldSQLiteReader(databaseURL: databaseURL, sql: "SELECT display_name FROM frames;")
+        try await store.clear()
+
+        let cleared = await store.getAllMetadata()
+        XCTAssertTrue(cleared.isEmpty)
+        let framesDirectory = directory.appendingPathComponent("frames", isDirectory: true)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: framesDirectory.path), [".store-id"])
+        // The rewrite got through; only the truncation is outstanding.
+        XCTAssertEqual(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL), "truncate")
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL).isEmpty)
+
+        // A periodic retry while the reader is still there leaves the request in place.
+        let stillPending = await store.retryPendingCleanup(lockWaitMilliseconds: 250)
+        XCTAssertTrue(stillPending)
+        XCTAssertEqual(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL), "truncate")
+
+        reader.release()
+        // The reader going away removes nothing by itself, here or after a restart.
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL).isEmpty)
+        let killedDirectory = try SQLiteStoreFiles.killedAppCopy(of: directory)
+        defer { try? FileManager.default.removeItem(at: killedDirectory) }
+        let killedDatabaseURL = killedDirectory.appendingPathComponent("frames.sqlite")
+        XCTAssertFalse(SQLiteStoreFiles.filesContaining(marker, databaseURL: killedDatabaseURL).isEmpty)
+
+        // Quit finishes it.
+        await store.flush()
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.filesContaining(marker, databaseURL: databaseURL), [])
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), 0)
+
+        // The store still takes captures, and with nothing pending a retry
+        // leaves the log alone.
+        let resumed = Date()
+        _ = try await store.beginCaptureSession(at: resumed)
+        _ = try await store.recordTestCapture(makeImage(), timestamp: resumed, hash: 9)
+        let stored = await store.getAllMetadata()
+        XCTAssertEqual(stored.count, 1)
+        let logBytes = SQLiteStoreFiles.walByteCount(databaseURL: databaseURL)
+        XCTAssertGreaterThan(logBytes, 0)
+        let wasPending = await store.retryPendingCleanup()
+        XCTAssertFalse(wasPending)
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), logBytes)
+
+        // A clear that nothing blocks leaves no request behind.
+        try await store.clear()
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: databaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.walByteCount(databaseURL: databaseURL), 0)
+
+        // Restart: the next launch finishes the cleanup the killed app left.
+        let reopened = try FrameStore(directory: killedDirectory)
+        XCTAssertNil(try SQLiteStoreFiles.text(pendingStep, databaseURL: killedDatabaseURL))
+        XCTAssertEqual(SQLiteStoreFiles.filesContaining(marker, databaseURL: killedDatabaseURL), [])
+        let reopenedStart = Date()
+        _ = try await reopened.beginCaptureSession(at: reopenedStart)
+        _ = try await reopened.recordTestCapture(makeImage(), timestamp: reopenedStart, hash: 10)
+        let reopenedStored = await reopened.getAllMetadata()
+        XCTAssertEqual(reopenedStored.count, 1)
+    }
+
     func testClearReportsRetainedPayloadAndRetryEventuallyDeletesIt() async throws {
         let removal = ClearRemovalFailureProbe()
         let store = try FrameStore(

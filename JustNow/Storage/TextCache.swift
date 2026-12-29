@@ -194,6 +194,7 @@ actor TextCache {
     /// broken store does not retry on every search (including searches
     /// re-triggered by index-status polling).
     private static let reconnectMinimumInterval: TimeInterval = 1
+    private static let busyTimeoutMilliseconds: Int32 = 2000
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     /// `directory` is injectable so tests can run against a temporary
@@ -550,6 +551,14 @@ actor TextCache {
             // every token until the index is rebuilt.
             try execute("INSERT INTO frame_text_fts(frame_text_fts) VALUES('rebuild');")
             try execute("DELETE FROM frame_text;")
+            // Recorded with the delete, so a kill before the cleanup below
+            // still leaves the request for the next launch.
+            try execute(
+                """
+                INSERT INTO pending_cleanup (id, step) VALUES (1, 'vacuum')
+                ON CONFLICT(id) DO UPDATE SET step = excluded.step;
+                """
+            )
             if hasPrefixIndex {
                 try execute("INSERT INTO frame_text_prefix_fts(frame_text_prefix_fts) VALUES('delete-all');")
                 try writePrefixIndexState(PrefixIndexState(builtThrough: Self.prefixIndexCopied, complete: true, fingerprint: 0))
@@ -575,18 +584,66 @@ actor TextCache {
                 "OCR cache clear verification found \(remainingRows) remaining row(s)"
             )
         }
-        // Deleted rows stay readable in free pages and the WAL until the file
-        // is rewritten. The clear has committed, so compaction is best-effort.
-        // Both steps always run.
-        do {
-            try execute("VACUUM;")
-        } catch {
-            Self.logger.error("OCR cache VACUUM after clear failed: \(error.localizedDescription)")
+        // The clear has committed, so a cleanup that cannot finish now does
+        // not fail it; it stays pending and is retried.
+        finishPendingCleanup()
+    }
+
+    /// Finishes what a clear owes the disk. Deleted rows stay readable in
+    /// free pages and the WAL until the file is rewritten and the log is
+    /// truncated, and another process reading the database can hold the
+    /// truncation off for longer than this connection waits. The request
+    /// therefore stays in `pending_cleanup` until both steps have succeeded,
+    /// and is retried on the maintenance tick, at quit and at the next open.
+    /// Only the outstanding step runs: once the rewrite is done, a retry is
+    /// one checkpoint. Does nothing when no cleanup is pending.
+    ///
+    /// `lockWaitMilliseconds` replaces the connection's wait for readers for
+    /// this attempt, so a periodic retry does not stall OCR writes and search.
+    func finishPendingCleanup(lockWaitMilliseconds: Int32? = nil) {
+        guard let db, let step = pendingCleanupStep() else { return }
+        if let lockWaitMilliseconds {
+            sqlite3_busy_timeout(db, lockWaitMilliseconds)
         }
+        defer {
+            if lockWaitMilliseconds != nil {
+                sqlite3_busy_timeout(db, Self.busyTimeoutMilliseconds)
+            }
+        }
+        // A periodic retry that finds the reader still there is not news.
+        let logsFailure = lockWaitMilliseconds == nil
+        var rewritten = step == "truncate"
+        if !rewritten {
+            do {
+                try execute("VACUUM;")
+                try execute("UPDATE pending_cleanup SET step = 'truncate';")
+                rewritten = true
+            } catch {
+                if logsFailure {
+                    Self.logger.error("OCR cache VACUUM after clear failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        // Truncating the log is worth doing even when the rewrite failed.
         do {
             try checkpointTruncate()
+            guard rewritten else { return }
+            try execute("DELETE FROM pending_cleanup;")
+            // Removing the request is the only thing in the log now.
+            try? checkpointTruncate()
         } catch {
-            Self.logger.error("OCR cache WAL truncation after clear failed: \(error.localizedDescription)")
+            if logsFailure {
+                Self.logger.error("OCR cache WAL truncation after clear failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func pendingCleanupStep() -> String? {
+        try? withPreparedStatement("SELECT step FROM pending_cleanup;") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW, let step = sqlite3_column_text(statement, 0) else {
+                return nil
+            }
+            return String(cString: step)
         }
     }
 
@@ -719,7 +776,7 @@ actor TextCache {
         // A closing connection checkpoints the WAL under an exclusive lock;
         // without a busy timeout, opening a new connection during that window
         // fails instantly and permanently disables the cache for the session.
-        sqlite3_busy_timeout(connection, 2000)
+        sqlite3_busy_timeout(connection, busyTimeoutMilliseconds)
 
         do {
             try execute("PRAGMA journal_mode=WAL;", on: connection)
@@ -770,6 +827,18 @@ actor TextCache {
             on: db
         )
         try execute("CREATE INDEX IF NOT EXISTS idx_frame_text_timestamp ON frame_text(timestamp DESC);", on: db)
+        // One row while a clear still owes the disk its cleanup; see
+        // `finishPendingCleanup`. `step` is 'vacuum' or 'truncate'.
+        try execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_cleanup (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                step TEXT NOT NULL
+            );
+            """
+            ,
+            on: db
+        )
     }
 
     /// FTS5 maintains its own durable inverted index; routine rebuilds are
@@ -1249,6 +1318,8 @@ actor TextCache {
     }
 
     private func finishOpening() async {
+        // A clear that an earlier launch could not finish cleaning up.
+        finishPendingCleanup()
         migrateLegacyCacheIfNeeded()
         // A search may already have loaded it; rows written since resolve
         // through the map or, once, through SQLite.

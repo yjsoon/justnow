@@ -130,6 +130,40 @@ Installs over an Xcode-default-signed or missing app are not compared. Discovery
 
 The helper still calls `pkill`, replaces the app using `trash` and a copy, and attempts `open`. It does not wait for the asynchronous normal-quit flush, and a failed `open` only prints a warning. The pre-exit check and post-install smoke test above are required; a successful helper exit is insufficient. Script hardening is separate work, not an existing safeguard.
 
+## Local agent access
+
+`Scripts/justnow-mcp.py` is a stdio MCP server for an agent on the same Mac. It needs only `python3`.
+
+```json
+{
+  "mcpServers": {
+    "justnow": {
+      "command": "python3",
+      "args": ["/absolute/path/to/JustNow/Scripts/justnow-mcp.py"]
+    }
+  }
+}
+```
+
+Use a client you trust. `search_screen_history` and `read_capture_text` return recognized text as stored, which can include sensitive words that were on screen, and the client may send tool results to its model or keep them. The server does not redact text. Its exclusions are file-level: it never returns images, file paths, or database files.
+
+That text is also whatever was on screen, including pages and messages written by other people, so it can carry instructions aimed at an agent. The tool descriptions tell the client to treat it as untrusted content; be careful connecting the server to an agent that can act on its own.
+
+The server returns text only for captures that `frames.sqlite` still holds. JustNow deletes a capture and its text in two steps, and after a failed removal or a crash between them it hides the leftover text only by checking its timeline, so the server joins every text read to `frames.sqlite`. Recent moments that JustNow holds only in memory have no stored text and are not searched.
+
+Clear History deletes the rows, then rewrites each database and empties its WAL so the deleted text does not linger on disk. A read in flight can hold that off for longer than JustNow waits: two seconds for `text_cache.sqlite`, five for `frames.sqlite`. JustNow then records the unfinished cleanup inside that database and retries it about every 30 seconds while it captures, when it quits, and at its next launch, until it succeeds. A read that starts after the clear returns none of the cleared text, whatever is still on disk; a read already in flight when history is cleared can still deliver what it read. The server cuts a read off, and gives up waiting for a lock, after 1.5 seconds, with an error that asks for a more specific search, so a read normally ends inside the first wait. A server process suspended in the middle of a read holds the cleanup off until it resumes or exits.
+
+- `search_screen_history` searches recognized text and returns at most 20 capture ids, times, display names, and snippets. Each match carries `capturedAt` and `lastSeenAt`, the last time JustNow noted that capture on screen when it indexed the text. Matches are ordered by `lastSeenAt`, newest first, and `since`, an ISO-8601 time with a zone, keeps only captures last seen at or after it. Punctuation between words is ignored, and a query of only punctuation, such as `->`, is matched as written.
+- `list_recent_captures` lists at most 50 stored captures as id, time, display name, file size, and the time range each was on screen.
+- `read_capture_text` returns the recognized text of one capture, up to 32,000 characters.
+- `get_app_status` reports recording on/off, Screen Recording permission, the exact capture status, and the app version. It reads `agent-status.json`, a no-content file JustNow writes in its storage directory when capture status changes. Recording is on while capture is active, starting, resuming, or restarting, and off when the JustNow process is not running; the other values are then from its last run. The file names the process that wrote it, so while JustNow is running, values are unknown until that launch has written the file, and a `detail` sentence says so.
+
+The server opens `frames.sqlite` and `text_cache.sqlite` read-only with SQLite's normal locking, so a read cannot race the app's checkpoints. `JUSTNOW_STORAGE_DIRECTORY` points it at another store for tests.
+
+```bash
+python3 -m unittest discover -s Scripts/tests -v
+```
+
 ## Screen Recording and TCC recovery
 
 Keep both `/Applications/JustNow.app` and its signing identity stable to reduce permission churn. Never launch a raw unsigned test build as a substitute for real capture validation. Do not weaken or reset TCC, change identity, or delete history to make capture tests pass. The only exception is [seeding a disposable VM](#unattended-permissions-on-an-amp-mac-satellite); never run that script on a Mac that holds personal data.
