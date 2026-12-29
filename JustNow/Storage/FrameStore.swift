@@ -171,6 +171,8 @@ actor FrameStore {
         database = prepared.database
         storeID = prepared.storeID
         framesDirectoryReconciledAtOpen = prepared.framesDirectoryReconciled
+        // A clear that an earlier launch could not finish cleaning up.
+        Self.finishPendingCleanup(in: database)
 
         try Self.finaliseLegacyManifestBackupIfNeeded(
             fileManager: fileManager,
@@ -735,13 +737,9 @@ actor FrameStore {
         } catch {
             throw FrameStoreError.database(String(describing: error))
         }
-        // The delete has committed, so compaction failure must not report the
-        // clear as failed; record it for diagnostics instead.
-        do {
-            try database.compactAfterClear()
-        } catch {
-            Self.logStorageDiagnostic("Clear could not compact the history database: \(DiagnosticsLogFormat.describe(error))")
-        }
+        // The delete has committed, so a cleanup that cannot finish now must
+        // not report the clear as failed. It stays pending and is retried.
+        Self.finishPendingCleanup(in: database)
 
         let cleanupCandidates = pendingClearURLs
             + payloadFiles
@@ -879,7 +877,30 @@ actor FrameStore {
         return (total, wal)
     }
 
+    /// Retries the cleanup a clear could not finish; see
+    /// `FrameDatabase.finishPendingCleanup`. Returns false when none was pending.
+    @discardableResult
+    func retryPendingCleanup(lockWaitMilliseconds: Int32? = nil) -> Bool {
+        Self.finishPendingCleanup(in: database, lockWaitMilliseconds: lockWaitMilliseconds)
+    }
+
+    @discardableResult
+    private static func finishPendingCleanup(in database: FrameDatabase, lockWaitMilliseconds: Int32? = nil) -> Bool {
+        do {
+            return try database.finishPendingCleanup(lockWaitMilliseconds: lockWaitMilliseconds)
+        } catch {
+            // A periodic retry that finds the reader still there is not news.
+            if lockWaitMilliseconds == nil {
+                logStorageDiagnostic("Clear could not compact the history database: \(DiagnosticsLogFormat.describe(error))")
+            }
+            return true
+        }
+    }
+
     func flush() {
+        // A pending cleanup ends in a truncating checkpoint, which covers the
+        // one below and waits as long for readers.
+        guard !retryPendingCleanup() else { return }
         do {
             try database.checkpoint()
         } catch {

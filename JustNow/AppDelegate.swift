@@ -1260,6 +1260,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         }
         statusItemController?.setCaptureStatus(status)
         refreshStatusItemCaptureState()
+        if !isRunningUnderXCTest {
+            AgentStatusFile.publish(
+                status,
+                hasScreenRecordingPermission: ScreenCaptureManager.hasScreenRecordingPermission(),
+                in: PrivateStorageProtection.defaultStorageDirectory
+            )
+        }
     }
 
     private func refreshStatusItemCaptureState() {

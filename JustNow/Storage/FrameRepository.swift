@@ -273,12 +273,17 @@ nonisolated protocol FrameRepository: Sendable {
     func durableJPEGPayloadBytes() async -> Int64
     func storageStatistics() async -> FrameStorageStatistics
     func flush() async
+    /// Retries the disk cleanup a clear could not finish, waiting at most
+    /// `lockWaitMilliseconds` for readers. Defaults to doing nothing.
+    func retryPendingCleanup(lockWaitMilliseconds: Int32) async
 }
 
 extension FrameRepository {
     func captureAdmissionMode() async -> FrameCaptureAdmissionMode {
         .diskCadenceFiltered
     }
+
+    func retryPendingCleanup(lockWaitMilliseconds: Int32) async {}
 
     func loadPreviewSourceImage(id: UUID) async throws -> CGImage {
         try await loadFullImage(id: id)
@@ -475,6 +480,10 @@ nonisolated final class DiskFrameRepository: HybridDurableRepository, Sendable {
 
     func flush() async {
         await frameStore.flush()
+    }
+
+    func retryPendingCleanup(lockWaitMilliseconds: Int32) async {
+        await frameStore.retryPendingCleanup(lockWaitMilliseconds: lockWaitMilliseconds)
     }
 
     func encodedPayload(id: UUID) async throws -> Data {
