@@ -2707,6 +2707,274 @@ final class FrameBufferTests: XCTestCase {
         )
     }
 
+    /// Captures append or extend the newest span in place and fall back to a
+    /// full re-sort otherwise. Random captures across three displays (one
+    /// without an ID), cross-display timestamps out of order, repeated images,
+    /// RAM eviction, pause/resume, and prunes must always leave the projection
+    /// a full rebuild would, over the entries the repository holds.
+    func testRandomCapturesKeepTimelineEqualToFullRebuild() async throws {
+        let images = try (0..<4).map { try makeStructuredImage(seed: 300 + $0) }
+        let displays: [DisplayInfo?] = [
+            DisplayInfo(id: UUID(), displayID: 1, name: "A"),
+            DisplayInfo(id: UUID(), displayID: 2, name: "B"),
+            nil
+        ]
+        for (modeIndex, byteCap) in [nil, 4_000].enumerated() {
+            for seed in 0..<3 {
+                let storage = directory.appendingPathComponent("random-\(modeIndex)-\(seed)", isDirectory: true)
+                let store = try FrameStore(directory: storage)
+                let repository: any FrameRepository = byteCap.map {
+                    HybridFrameRepository(frameStore: store, byteCap: $0)
+                } ?? DiskFrameRepository(frameStore: store)
+                let buffer = try await FrameBuffer(
+                    retentionPolicy: .default24Hours,
+                    storageDirectory: storage,
+                    diagnosticsLog: nil,
+                    frameRepository: repository,
+                    historyStorageMode: byteCap.map { .hybridRAM(byteCap: $0) } ?? .allDisk
+                )
+                var generator = SeededGenerator(seed: UInt64(seed + 1) &* 0x9E37_79B9_7F4A_7C15)
+                var clock = Date().addingTimeInterval(-3_600)
+                try await buffer.beginCaptureSession(at: clock)
+                let context = "mode \(modeIndex) seed \(seed)"
+
+                for step in 0..<150 {
+                    let roll = Int.random(in: 0..<100, using: &generator)
+                    if roll < 4 {
+                        try await buffer.endCaptureSession(reason: .paused)
+                        clock.addTimeInterval(5)
+                        try await buffer.beginCaptureSession(at: clock)
+                    } else if roll < 7 {
+                        let oldest = buffer.getTimelineEntries().map(\.span.observedThroughAt).min() ?? clock
+                        let age = Date().timeIntervalSince(oldest) - Double.random(in: 0...60, using: &generator)
+                        await buffer.updateRetentionPolicy(
+                            RetentionPolicy(tiers: [RetentionTier(maxAge: max(1, age), minimumSpacing: 0)])
+                        )
+                    } else {
+                        // Mostly forward; sometimes another display reports a
+                        // slightly earlier time than the newest span, or the
+                        // same time, which ties the observation baselines.
+                        let advance = roll < 15 ? -0.3 : roll < 25 ? 0 : Double.random(in: 0.2...4, using: &generator)
+                        clock.addTimeInterval(advance)
+                        let repeatsImage = Int.random(in: 0..<100, using: &generator) < 55
+                        let image = images[repeatsImage ? 0 : Int.random(in: 0..<images.count, using: &generator)]
+                        let display = displays[Int.random(in: 0..<displays.count, using: &generator)]
+                        await buffer.addFrameSync(image, timestamp: clock, display: display)
+                    }
+                    XCTAssertTrue(
+                        buffer.timelineProjectionMatchesFullRebuildForTesting(),
+                        "\(context) step \(step)"
+                    )
+                    if step % 25 == 24 {
+                        let repositoryTimeline = await repository.orderedTimeline()
+                        XCTAssertEqual(
+                            timelineDifferences(buffer.getTimelineEntries(), repositoryTimeline),
+                            [],
+                            "\(context) step \(step)"
+                        )
+                    }
+                }
+                XCTAssertGreaterThan(buffer.getTimelineEntries().count, 5, context)
+                try await buffer.endCaptureSession(reason: .paused)
+            }
+        }
+    }
+
+    /// Each step reaches one condition that alone keeps a save out of the
+    /// in-place path: real repositories rarely produce these upserts, so the
+    /// probe scripts them. Order, browsing order, and the duplicate baseline
+    /// must still match a full rebuild.
+    func testOutOfPlaceUpsertsStillMatchFullRebuild() async throws {
+        let a = UUID()
+        let b = UUID()
+        func entry(
+            _ id: UUID, start: Double, through: Double, display: UUID, hash: UInt64 = 1, frame frameID: UUID? = nil
+        ) -> TimelineEntry {
+            let frame = StoredFrame(
+                id: frameID ?? id, timestamp: Date(timeIntervalSince1970: start), hash: hash,
+                displayID: display, displayName: nil
+            )
+            return TimelineEntry(
+                span: TimelineSpan(
+                    id: id, frameID: frame.id, sessionID: UUID(),
+                    startedAt: Date(timeIntervalSince1970: start),
+                    observedThroughAt: Date(timeIntervalSince1970: through),
+                    observationCount: 1, displayID: display, displayName: nil
+                ),
+                frame: frame
+            )
+        }
+        let image = try makeStructuredImage(seed: 410)
+        func makeBuffer() async throws -> (FrameBuffer, FrameRepositoryProbe) {
+            let probe = FrameRepositoryProbe(frames: [], image: image, exportedURL: directory.appendingPathComponent("x.jpg"))
+            // Scripted times are in 1970; keep retention from pruning them.
+            let buffer = try await FrameBuffer(
+                retentionPolicy: RetentionPolicy(tiers: [RetentionTier(maxAge: .greatestFiniteMagnitude, minimumSpacing: 0)]),
+                storageDirectory: directory, diagnosticsLog: nil,
+                frameRepository: probe, historyStorageMode: .allDisk
+            )
+            try await buffer.beginCaptureSession(at: Date(timeIntervalSince1970: 0))
+            return (buffer, probe)
+        }
+        // Captures go to the legacy display far apart in time, so each one is
+        // saved and its own duplicate baseline stays apart from the scripted ones.
+        var clock = 1_000.0
+        func save(_ upserts: [TimelineEntry], _ buffer: FrameBuffer, _ probe: FrameRepositoryProbe) async {
+            await probe.scriptSaveUpserts(upserts)
+            clock += 1_000
+            await buffer.addFrameSync(image, timestamp: Date(timeIntervalSince1970: clock), display: nil)
+            XCTAssertTrue(buffer.timelineProjectionMatchesFullRebuildForTesting())
+        }
+        func ids(_ buffer: FrameBuffer) -> [UUID] { buffer.getTimelineEntries().map(\.span.id) }
+
+        // A new span that starts before the newest one, though observed later.
+        var (buffer, probe) = try await makeBuffer()
+        let first = UUID(), early = UUID()
+        await save([entry(first, start: 100, through: 100, display: a)], buffer, probe)
+        await save([entry(early, start: 50, through: 300, display: b)], buffer, probe)
+        XCTAssertEqual(ids(buffer), [early, first])
+
+        // An older span whose start moves past the next span's.
+        await save([entry(early, start: 120, through: 400, display: b)], buffer, probe)
+        XCTAssertEqual(ids(buffer), [first, early])
+
+        // An older span observed again, but still before the newest row.
+        await save([entry(first, start: 100, through: 200, display: a)], buffer, probe)
+        XCTAssertEqual(buffer.getFrames().map(\.timestamp.timeIntervalSince1970), [200, 400])
+
+        // The newest span observed earlier than before.
+        await save([entry(early, start: 120, through: 150, display: b)], buffer, probe)
+        XCTAssertEqual(buffer.getFrames().map(\.timestamp.timeIntervalSince1970), [150, 200])
+
+        // The newest span moving to another display, then to another frame.
+        await save([entry(early, start: 120, through: 500, display: a)], buffer, probe)
+        await save([entry(early, start: 120, through: 600, display: a, frame: UUID())], buffer, probe)
+        XCTAssertFalse(buffer.containsFrame(id: early))
+
+        // A non-newest span tying the display's latest observation. It takes
+        // the duplicate baseline because it starts later, which only the full
+        // rebuild can tell.
+        (buffer, probe) = try await makeBuffer()
+        let winner = UUID(), tying = UUID(), other = UUID()
+        await save([entry(winner, start: 100, through: 200, display: a, hash: 7)], buffer, probe)
+        await save([entry(tying, start: 140, through: 150, display: a, hash: 9)], buffer, probe)
+        await save([entry(other, start: 160, through: 160, display: b)], buffer, probe)
+        await save([entry(tying, start: 140, through: 200, display: a, hash: 9)], buffer, probe)
+        XCTAssertEqual(ids(buffer), [winner, tying, other])
+
+        // A new newest span tying the display's latest observation wins it,
+        // so a capture matching it is a duplicate and is not saved.
+        (buffer, probe) = try await makeBuffer()
+        let x = try makeStructuredImage(seed: 411)
+        let y = try makeStructuredImage(seed: 412)
+        let xHash = await PerceptualHash.compute(from: x)
+        let yHash = await PerceptualHash.compute(from: y)
+        XCTAssertNotEqual(xHash, yHash)
+        let display = DisplayInfo(id: a, displayID: 1, name: "A")
+        await probe.scriptSaveUpserts([entry(UUID(), start: 100, through: 200, display: a, hash: yHash)])
+        await buffer.addFrameSync(y, timestamp: Date(timeIntervalSince1970: 199), display: display)
+        await probe.scriptSaveUpserts([entry(UUID(), start: 150, through: 200, display: a, hash: xHash)])
+        await buffer.addFrameSync(x, timestamp: Date(timeIntervalSince1970: 199.5), display: display)
+        XCTAssertTrue(buffer.timelineProjectionMatchesFullRebuildForTesting())
+        await buffer.addFrameSync(x, timestamp: Date(timeIntervalSince1970: 199.8), display: display)
+        let saves = await probe.saveRequests().count
+        XCTAssertEqual(saves, 2)
+    }
+
+    /// The comparison the randomized test relies on: times one ULP apart
+    /// match even across a microsecond rounding boundary, and a repeated row
+    /// is reported even when both timelines repeat it.
+    func testTimelineDifferencesToleratesOneULPAndReportsRepeatedRows() {
+        func entry(_ id: UUID, start: Double, count: Int = 1) -> TimelineEntry {
+            let frame = StoredFrame(
+                id: id, timestamp: Date(timeIntervalSince1970: start), hash: 1, displayID: nil, displayName: nil
+            )
+            return TimelineEntry(
+                span: TimelineSpan(
+                    id: id, frameID: id, sessionID: id,
+                    startedAt: Date(timeIntervalSince1970: start),
+                    observedThroughAt: Date(timeIntervalSince1970: start),
+                    observationCount: count, displayID: nil, displayName: nil
+                ),
+                frame: frame
+            )
+        }
+        func roundedMicroseconds(_ entry: TimelineEntry) -> Double {
+            (entry.span.startedAt.timeIntervalSince1970 * 1_000_000).rounded()
+        }
+
+        // Step by one ULP (about 0.24 µs at this date) to the pair of
+        // adjacent times that round to different whole microseconds.
+        var time = 1_798_444_800.0
+        while (time * 1_000_000).rounded() == (time.nextUp * 1_000_000).rounded() {
+            time = time.nextUp
+        }
+        let a = UUID(), b = UUID()
+        let below = entry(a, start: time)
+        let above = entry(a, start: time.nextUp)
+        XCTAssertNotEqual(below.span.startedAt, above.span.startedAt)
+        XCTAssertNotEqual(roundedMicroseconds(below), roundedMicroseconds(above))
+        XCTAssertEqual(timelineDifferences([below], [above]), [])
+
+        // Beyond the tolerance, and in any other field, rows must match.
+        XCTAssertEqual(timelineDifferences([below], [entry(a, start: time + 0.000_003)]).count, 2)
+        XCTAssertEqual(timelineDifferences([below], [entry(a, start: time, count: 2)]).count, 1)
+        XCTAssertEqual(timelineDifferences([below], [entry(b, start: time)]).count, 1)
+
+        // A repeated row, on one side or on both.
+        let other = entry(b, start: time + 1)
+        XCTAssertFalse(timelineDifferences([below, other], [below, other, other]).isEmpty)
+        XCTAssertFalse(timelineDifferences([below, other, other], [below, other, other]).isEmpty)
+        XCTAssertEqual(timelineDifferences([below, other], [other, below]), [])
+    }
+
+    /// What differs between two timelines that should hold the same spans, in
+    /// any order. Rows are matched by span ID, which must not repeat. A
+    /// durable round trip can move a Date by one ULP, so times may differ by
+    /// up to a microsecond; every other compared field must be equal.
+    private func timelineDifferences(_ lhs: [TimelineEntry], _ rhs: [TimelineEntry]) -> [String] {
+        var differences: [String] = []
+        if lhs.count != rhs.count {
+            differences.append("row counts \(lhs.count) and \(rhs.count)")
+        }
+        var rows: [[UUID: TimelineEntry]] = []
+        for (name, entries) in [("first", lhs), ("second", rhs)] {
+            var byID: [UUID: TimelineEntry] = [:]
+            for entry in entries {
+                if byID.updateValue(entry, forKey: entry.span.id) != nil {
+                    differences.append("\(name) timeline repeats span \(entry.span.id)")
+                }
+            }
+            rows.append(byID)
+        }
+        let ids = Set(rows[0].keys)
+        if ids != Set(rows[1].keys) {
+            differences.append("span IDs differ: \(ids.symmetricDifference(rows[1].keys))")
+        }
+        for id in ids.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let left = rows[0][id], let right = rows[1][id] else { continue }
+            func exact<Value: Equatable>(_ field: String, _ value: (TimelineEntry) -> Value) {
+                if value(left) != value(right) {
+                    differences.append("span \(id) \(field): \(value(left)) and \(value(right))")
+                }
+            }
+            exact("frame") { $0.frame.id }
+            exact("session") { $0.span.sessionID }
+            exact("observation count") { $0.span.observationCount }
+            exact("display") { $0.span.displayID }
+            exact("hash") { $0.frame.hash }
+            for (field, time) in [
+                ("start", \TimelineSpan.startedAt), ("observed through", \TimelineSpan.observedThroughAt)
+            ] {
+                let gap = left.span[keyPath: time].timeIntervalSince(right.span[keyPath: time])
+                if abs(gap) > 0.000_001 {
+                    differences.append("span \(id) \(field) differs by \(gap) s")
+                }
+            }
+        }
+        return differences
+    }
+
     private func makeStructuredImage(seed: Int) throws -> CGImage {
         try XCTUnwrap(
             TestImageFactory.makeImage(width: 64, height: 64) { x, y in
@@ -2889,6 +3157,8 @@ private actor FrameRepositoryProbe: FrameRepository {
     private var endInvocationCount = 0
     private var endFailuresRemaining: Int
     private let coalesceExactJPEG: Bool
+    /// Returned, one per save, instead of the probe's own effects.
+    private var scriptedSaveEffects: [FrameRepositoryEffects] = []
     private var jpegByFrameID: [UUID: Data] = [:]
     private var fullImageRequestIDs: [UUID] = []
     private var exportRequestValues: [(id: UUID, timestamp: Date)] = []
@@ -3042,6 +3312,14 @@ private actor FrameRepositoryProbe: FrameRepository {
             await withCheckedContinuation { continuation in
                 suspendedSaveContinuation = continuation
             }
+        }
+        if !scriptedSaveEffects.isEmpty {
+            let effects = scriptedSaveEffects.removeFirst()
+            return FrameRepositorySaveResult(
+                mutation: .inserted(effects.timelineUpserts[0]),
+                outcome: saveOutcome,
+                effects: effects
+            )
         }
         if coalesceExactJPEG,
            let priorIndex = spans.indices.last,
@@ -3234,6 +3512,13 @@ private actor FrameRepositoryProbe: FrameRepository {
 
     func croppedExportTimestamps() -> [Date] {
         croppedExportTimestampValues
+    }
+
+    func scriptSaveUpserts(_ upserts: [TimelineEntry]) {
+        precondition(!upserts.isEmpty, "A scripted save reports its first upsert as the saved entry, so it needs one")
+        var effects = FrameRepositoryEffects.empty
+        effects.timelineUpserts = upserts
+        scriptedSaveEffects.append(effects)
     }
 
     func saveRequests() -> [SaveRequest] {
