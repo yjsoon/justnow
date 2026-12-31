@@ -60,6 +60,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     /// What the running Watch was started with, to notice a change in Settings.
     private var appliedWatchSettings: WatchSettings?
     private var watchRestartTask: Task<Void, Never>?
+    /// Watch on its own: finishes a history clear an earlier launch left pending.
+    private var pendingHistoryCleanupTask: Task<Void, Never>?
     /// Nil until a new install has picked a mode; nothing runs before that.
     private var launchMode: AppMode?
     private let modeChooser = ModeChooserWindowController()
@@ -221,7 +223,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
     }
 
     /// Runs the parts of JustNow the mode calls for. Watch on its own never
-    /// opens the history store, starts capture or runs rewind's permission flow.
+    /// starts capture or runs rewind's permission flow, and opens the history
+    /// store only to finish a clear an earlier launch left pending.
     private func start(_ mode: AppMode) {
         launchMode = mode
         settingsContext.launchMode = mode
@@ -235,6 +238,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
             setupTimers()
             setupInputMonitor()
             setupSleepWakeObservers()
+        } else {
+            publishWatchOnlyAgentStatus()
+            let usesPrefixIndex = UserDefaults.standard.object(forKey: AppStorageKey.fasterSearchEnabled) as? Bool
+                ?? AppStorageDefault.fasterSearchEnabled
+            pendingHistoryCleanupTask = Task.detached(priority: .utility) {
+                await PendingHistoryCleanup.run(
+                    in: PrivateStorageProtection.defaultStorageDirectory,
+                    usesPrefixIndex: usesPrefixIndex
+                )
+            }
         }
         if mode.watchesPrompts {
             let store = WatchSettingsStore.shared
@@ -287,6 +300,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
                 // starts them here, after macOS's prompts, so Sparkle's first
                 // question does not land on top of them.
                 self.startUpdaterIfNeeded()
+                // Watch's prompts may have changed the Screen Recording grant.
+                self.publishWatchOnlyAgentStatus()
             }
             self.watchController = WatchController.startIfEnabled(
                 settings: settings,
@@ -295,7 +310,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, CaptureCoordinatorDelegate {
         }
     }
 
+    /// Capture never runs in Watch on its own, so the local MCP server hears
+    /// that recording is off from here instead of from `updateCaptureStatus`.
+    private func publishWatchOnlyAgentStatus() {
+        AgentStatusFile.publish(
+            .stopped,
+            hasScreenRecordingPermission: ScreenCaptureManager.hasScreenRecordingPermission(),
+            in: PrivateStorageProtection.defaultStorageDirectory
+        )
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        pendingHistoryCleanupTask?.cancel()
         watchRestartTask?.cancel()
         watchStartTask?.cancel()
         watchController?.stop()
