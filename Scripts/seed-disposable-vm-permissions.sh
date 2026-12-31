@@ -66,6 +66,9 @@ app_requirement="$(requirement_hex "${APP_PATH}")"
 agent_requirement="$(requirement_hex "${SATELLITE_AGENT}")"
 
 grant kTCCServiceScreenCapture "${BUNDLE_ID}" 0 "${app_requirement}"
+# Watch mode reads approval prompts and presses their buttons.
+grant kTCCServiceAccessibility "${BUNDLE_ID}" 0 "${app_requirement}"
+grant kTCCServicePostEvent "${BUNDLE_ID}" 0 "${app_requirement}"
 # The smoke-test driver reads JustNow's windows and posts key events.
 grant kTCCServiceAccessibility "${SATELLITE_AGENT}" 1 "${agent_requirement}"
 grant kTCCServicePostEvent "${SATELLITE_AGENT}" 1 "${agent_requirement}"
@@ -81,4 +84,4 @@ killall -9 replayd 2>/dev/null || true
 # Sparkle's first-run question would sit over the screen being captured.
 defaults write "${BUNDLE_ID}" SUEnableAutomaticChecks -bool false
 
-echo "Seeded ${BUNDLE_ID} in this VM: Screen Recording, capture approval, driver Accessibility."
+echo "Seeded ${BUNDLE_ID} in this VM: Screen Recording, capture approval, Accessibility, driver Accessibility."

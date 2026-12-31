@@ -91,6 +91,8 @@ nonisolated private func textCacheUnicodeContains(
 /// Caches OCR-extracted text for frames to speed up subsequent searches
 actor TextCache {
     nonisolated private static let logger = Logger(subsystem: "sg.tk.JustNow", category: "TextCache")
+    /// Returns a row while a clear's cleanup is pending; see `finishPendingCleanup`.
+    nonisolated static let pendingCleanupQuery = "SELECT 1 FROM pending_cleanup;"
     private let databaseURL: URL
     private let legacyCacheURL: URL
     private let clearHook: TextCacheClearHook?

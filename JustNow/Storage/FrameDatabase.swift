@@ -64,6 +64,8 @@ nonisolated final class FrameDatabase: @unchecked Sendable {
     /// `store_meta` key present while a clear still owes the disk its
     /// cleanup; see `finishPendingCleanup`. Its value is the outstanding step.
     private static let pendingCleanupKey = "pending_cleanup"
+    /// Returns a row while a clear's cleanup is pending.
+    static let pendingCleanupQuery = "SELECT 1 FROM store_meta WHERE key = '\(pendingCleanupKey)';"
 
     init(url: URL, durableCommitHook: FrameDatabaseCommitHook? = nil) throws {
         self.url = url

@@ -62,7 +62,7 @@ A satellite is a disposable VM with SIP disabled and passwordless sudo, but the 
 
 JustNow then starts capturing on first launch with no prompt (`tccPreflight=true` and `Capture started` in `~/Library/Logs/JustNow/diagnostics.log`), and the smoke-test driver is trusted for Accessibility. The script refuses to run anywhere but a satellite (a VM with the satellite's guest agent at `/opt/namespace/vmguest`), with SIP enabled, or while JustNow is running. A VM you keep can also have SIP disabled and passwordless sudo, and may hold personal data. It:
 
-- inserts allow rows into the system TCC database (`/Library/Application Support/com.apple.TCC/TCC.db`): Screen Recording for `sg.tk.JustNow`, bound to the installed build's designated requirement, and Accessibility plus event posting for `/opt/namespace/vmguest`, the process a satellite attributes agent commands to;
+- inserts allow rows into the system TCC database (`/Library/Application Support/com.apple.TCC/TCC.db`): Screen Recording, Accessibility and event posting for `sg.tk.JustNow`, bound to the installed build's designated requirement (Watch mode uses the last two to read approval prompts and press their buttons), and Accessibility plus event posting for `/opt/namespace/vmguest`, the process a satellite attributes agent commands to;
 - pre-approves macOS's "requesting to bypass the system private window picker" alert by dating JustNow's entry in `replayd`'s `ScreenCaptureApprovals.plist` far in the future, killing `replayd` around the edit so it cannot write its in-memory copy back;
 - turns off Sparkle's first-run update question (`SUEnableAutomaticChecks`).
 

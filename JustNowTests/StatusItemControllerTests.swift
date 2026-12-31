@@ -92,7 +92,57 @@ final class StatusItemControllerTests: XCTestCase {
         )
     }
 
-    private func makeController(menuWillOpen: @escaping () -> Void = {}) -> StatusItemController {
+    func testWatchOnlyMenuHasNoRewindRows() throws {
+        let controller = makeController(mode: .watch)
+
+        for tag in [StatusMenuItemTag.showTimeline, .pauseToggle, .frameCount, .captureStatus, .permissionHelp] {
+            XCTAssertNil(controller.item(for: tag))
+        }
+        XCTAssertEqual(try XCTUnwrap(controller.item(for: .watchStatus)).title, "Watch: Active")
+    }
+
+    func testRewindOnlyMenuHasNoWatchRows() {
+        let controller = makeController(mode: .rewind)
+
+        XCTAssertNil(controller.item(for: .watchStatus))
+        XCTAssertNil(controller.item(for: .accessibilityHelp))
+        XCTAssertNotNil(controller.item(for: .showTimeline))
+    }
+
+    func testWatchStatusDrivesRowHelpItemAndGlyphTogether() throws {
+        let controller = makeController(mode: .watch)
+
+        controller.setWatchStatus(.needsAccessibility)
+        XCTAssertEqual(try XCTUnwrap(controller.item(for: .watchStatus)).title, "Watch: Needs Accessibility")
+        XCTAssertFalse(try XCTUnwrap(controller.item(for: .accessibilityHelp)).isHidden)
+        XCTAssertEqual(controller.statusItemButtonDescriptionForTesting, "JustNow (Watch Needs Accessibility)")
+
+        controller.setWatchStatus(.active)
+        XCTAssertTrue(try XCTUnwrap(controller.item(for: .accessibilityHelp)).isHidden)
+        XCTAssertEqual(controller.statusItemButtonDescriptionForTesting, "JustNow (Watching)")
+    }
+
+    func testBothModeGlyphReportsCaptureAndWatchState() {
+        let controller = makeController(mode: .both)
+
+        controller.setCaptureState(.pausedManually)
+        controller.setWatchStatus(.needsAccessibility)
+        XCTAssertEqual(
+            controller.statusItemButtonDescriptionForTesting,
+            "JustNow (Paused), Watch Needs Accessibility"
+        )
+
+        controller.setCaptureState(.recording)
+        controller.setWatchStatus(.active)
+        XCTAssertEqual(controller.statusItemButtonDescriptionForTesting, "JustNow, Watching")
+        XCTAssertNotNil(controller.item(for: .captureStatus))
+        XCTAssertNotNil(controller.item(for: .watchStatus))
+    }
+
+    private func makeController(
+        mode: AppMode = .rewind,
+        menuWillOpen: @escaping () -> Void = {}
+    ) -> StatusItemController {
         let controller = StatusItemController(
             actions: StatusItemControllerActions(
                 showTimeline: {},
@@ -102,8 +152,10 @@ final class StatusItemControllerTests: XCTestCase {
                 quitApp: {},
                 showScreenRecordingHelp: {},
                 relaunch: {},
+                showAccessibilitySettings: {},
                 menuWillOpen: menuWillOpen
-            )
+            ),
+            mode: mode
         )
         controllers.append(controller)
         return controller

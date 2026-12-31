@@ -39,14 +39,21 @@ struct SettingsView: View {
     private var recentDetailMemoryMiB: Int = AppStorageDefault.recentDetailMemoryMiB
     @AppStorage(AppStorageKey.fasterSearchEnabled)
     private var fasterSearchEnabled: Bool = AppStorageDefault.fasterSearchEnabled
+    @AppStorage(AppStorageKey.rewindEnabled) private var rewindEnabled: Bool = true
+    @AppStorage(WatchSettings.Key.isEnabled) private var watchEnabled: Bool = false
     @State private var showHideIconInfoAlert: Bool = false
+    @AppStorage(WatchSettings.Key.includesScreenshot) private var watchIncludesScreenshot: Bool = true
+    @Bindable private var watchStore = WatchSettingsStore.shared
+    @State private var watchStatus: WatchStatus = .current
+    @State private var watchHasScreenRecording = CGPreflightScreenCaptureAccess()
+    @State private var watchEndpointStatus: WatchEndpointStatus?
 
     var context: SettingsContext = SettingsContext()
 
     static let privacyPolicyURL = URL(string: "https://justnow.tk.sg/privacy")!
 
     enum Tab: Hashable {
-        case general, rewind, capture, shortcuts
+        case general, rewind, capture, shortcuts, watch
     }
 
     @State var selectedTab: Tab = .general
@@ -62,9 +69,15 @@ struct SettingsView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             generalSettingsTab.tag(Tab.general)
-            rewindSettingsTab.tag(Tab.rewind)
-            captureSettingsTab.tag(Tab.capture)
-            shortcutsSettingsTab.tag(Tab.shortcuts)
+            // A Watch-only launch has no history, capture loop or shortcuts to set up.
+            if context.launchMode.keepsHistory {
+                rewindSettingsTab.tag(Tab.rewind)
+                captureSettingsTab.tag(Tab.capture)
+                shortcutsSettingsTab.tag(Tab.shortcuts)
+            }
+            if savedMode.watchesPrompts {
+                watchSettingsTab.tag(Tab.watch)
+            }
         }
         .tabViewStyle(.tabBarOnly)
         .frame(width: 660, height: 520)
@@ -77,6 +90,9 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             context.refreshLaunchAtLoginState()
+            // Returning from System Settings is when permissions change.
+            watchStatus = .current
+            watchHasScreenRecording = CGPreflightScreenCaptureAccess()
         }
         .task {
             await refreshSettingsLoop()
@@ -134,6 +150,39 @@ struct SettingsView: View {
 
     private var generalSettingsTab: some View {
         Form {
+            Section("Mode") {
+                Picker("JustNow does", selection: savedModeBinding) {
+                    ForEach(AppMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(savedMode.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if savedMode != context.launchMode {
+                    LabeledContent("Relaunch JustNow to switch to \(savedMode.title).") {
+                        Button("Relaunch…") {
+                            // Only a launch that keeps history has recent detail to lose.
+                            if context.launchMode.keepsHistory {
+                                showRelaunchConfirmation = true
+                            } else {
+                                context.relaunch()
+                            }
+                        }
+                    }
+                    if !savedMode.keepsHistory {
+                        Text("History already saved stays on this Mac until you clear it in Capture settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             Section("Launch") {
                 Toggle("Launch on startup", isOn: launchAtLoginBinding)
                     .disabled(!context.canConfigureLaunchAtLogin)
@@ -147,10 +196,12 @@ struct SettingsView: View {
                             }
                         }
 
-                    Text("macOS may still show its recording indicator. Pause or quit JustNow to stop capture.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if context.launchMode.keepsHistory {
+                        Text("macOS may still show its recording indicator. Pause or quit JustNow to stop capture.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -167,7 +218,7 @@ struct SettingsView: View {
             }
 
             Section("Privacy") {
-                Text("Your screen history stays on this Mac. JustNow only goes online for updates.")
+                Text(privacySummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -179,6 +230,248 @@ struct SettingsView: View {
         .tabItem {
             Text("General")
         }
+    }
+
+    private var watchSettingsTab: some View {
+        Form {
+            Section("Phone alerts") {
+                WatchPhoneSetupRows()
+
+                TextField(
+                    "ntfy server",
+                    text: $watchStore.protected.ntfyServer,
+                    prompt: Text(WatchSettings.defaultNtfyServer.absoluteString)
+                )
+
+                if !watchStore.protected.ntfyServer.isEmpty,
+                   WatchSettings.webURL(from: watchStore.protected.ntfyServer) == nil {
+                    Text("Enter the server's address in full, starting with https://. Until then alerts use \(watchNtfyServerName).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle("Include a picture of the prompt", isOn: $watchIncludesScreenshot)
+            }
+
+            Section("Answer from your phone") {
+                ForEach(watchSettings.processNames, id: \.self) { processName in
+                    let kind = ApprovalWindowScanner.promptKind(ofProcess: processName)
+                    Toggle(isOn: watchRemotePressBinding(for: processName)) {
+                        Text(kind.title)
+                        if let detail = kind.detail {
+                            Text(detail)
+                        }
+                    }
+                }
+
+                Text("Alerts for the kinds you turn on get buttons, and a tap presses that button on this Mac. JustNow saves each press with a picture in its storage on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let watchStorageWarning {
+                    Text(watchStorageWarning)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Section("How answers reach this Mac") {
+                Picker("Send answers through", selection: watchEndpointEnabledBinding) {
+                    Text("ntfy").tag(false)
+                    Text("Local endpoint").tag(true)
+                }
+
+                if watchStore.protected.endpointEnabled {
+                    Picker("Listen on", selection: $watchStore.protected.endpointBinding) {
+                        Text("This Mac only").tag(WatchEndpointBinding.localhost)
+                        Text("Tailscale").tag(WatchEndpointBinding.tailscale)
+                    }
+
+                    TextField("Port", value: watchEndpointPortBinding, format: .number.grouping(.never))
+
+                    TextField(
+                        "Address your phone uses",
+                        text: $watchStore.protected.endpointPublicURL,
+                        prompt: Text(watchDefaultEndpointAddress)
+                    )
+
+                    if let watchEndpointStatus {
+                        LabeledContent("Status") {
+                            Text(watchEndpointStatus.displayText)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Text(watchAnswerRouteNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .task(id: watchStore.protected.endpointEnabled) {
+                // The listener opens, fails and recovers on its own schedule.
+                while !Task.isCancelled {
+                    watchEndpointStatus = context.watchEndpointStatus()
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+
+            Section("Permissions") {
+                LabeledContent("Accessibility") {
+                    HStack(spacing: 8) {
+                        Text(watchStatus == .active ? "Allowed" : "Not allowed")
+                            .foregroundStyle(.secondary)
+                        if watchStatus == .needsAccessibility {
+                            Button("Open System Settings") {
+                                WatchPermissions.openAccessibilitySettings()
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    ["JustNow uses Accessibility to read approval prompts and press their buttons.",
+                     WatchPermissions.accessibilitySettingsNote]
+                        .compactMap { $0 }
+                        .joined(separator: " ")
+                )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if watchIncludesScreenshot {
+                    LabeledContent("Screen Recording") {
+                        HStack(spacing: 8) {
+                            Text(watchHasScreenRecording ? "Allowed" : "Not allowed")
+                                .foregroundStyle(.secondary)
+                            if !watchHasScreenRecording {
+                                Button("Open System Settings") {
+                                    ScreenRecordingSettingsGuide.shared.show(launchingFrom: nil)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("Used for the picture in an alert. Without it, alerts arrive with text only.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .tabItem {
+            Text("Watch")
+        }
+    }
+
+    private var watchSettings: WatchSettings {
+        .load(protected: watchStore.protected)
+    }
+
+    private func watchRemotePressBinding(for processName: String) -> Binding<Bool> {
+        Binding(
+            get: { watchStore.protected.remotePressProcessNames.contains(processName) },
+            set: { isAllowed in
+                if isAllowed {
+                    watchStore.protected.remotePressProcessNames.insert(processName)
+                } else {
+                    watchStore.protected.remotePressProcessNames.remove(processName)
+                }
+            }
+        )
+    }
+
+    private var watchEndpointEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { watchStore.protected.endpointEnabled },
+            set: { isEnabled in
+                var protected = watchStore.protected
+                if isEnabled {
+                    protected.ensureEndpointToken()
+                }
+                protected.endpointEnabled = isEnabled
+                watchStore.protected = protected
+            }
+        )
+    }
+
+    /// Keeps a port that cannot be listened on from being saved.
+    private var watchEndpointPortBinding: Binding<Int> {
+        Binding(
+            get: { watchStore.protected.endpointPort },
+            set: { port in
+                if (1...Int(UInt16.max)).contains(port) {
+                    watchStore.protected.endpointPort = port
+                }
+            }
+        )
+    }
+
+    /// What alert buttons call when the address field is left empty.
+    private var watchDefaultEndpointAddress: String {
+        WatchSettings.defaultPublicURL(
+            binding: watchStore.protected.endpointBinding,
+            port: UInt16(clamping: watchStore.protected.endpointPort)
+        ).absoluteString
+    }
+
+    private var watchAnswerRouteNote: String {
+        guard watchStore.protected.endpointEnabled else {
+            return "Taps pass through \(watchNtfyServerName) on a second private topic, and nothing on this Mac is reachable from outside. Anyone who learns your alert topic could answer as well as read."
+        }
+        let address = watchStore.protected.endpointPublicURL
+        if !address.isEmpty, WatchSettings.webURL(from: address) == nil {
+            return "Enter the address in full, starting with http:// or https://. Until then alerts use \(watchDefaultEndpointAddress)."
+        }
+        return "Taps go straight to this Mac and not through \(watchNtfyServerName), so your phone has to reach the address above. While the endpoint is not listening, alerts arrive without buttons."
+    }
+
+    private var watchNtfyServerName: String {
+        let server = watchSettings.ntfyServer
+        return server.host() ?? server.absoluteString
+    }
+
+    /// Says so when the settings above are not where only JustNow can reach them.
+    private var watchStorageWarning: String? {
+        if watchStore.isUnreadable {
+            return "JustNow could not read its Watch settings from the Keychain, so changes here are not saved. Relaunch JustNow to try again."
+        }
+        if !watchStore.isProtected {
+            return "This build of JustNow is not signed to keep Watch's settings in the Keychain, so other apps on this Mac can read and change them."
+        }
+        return nil
+    }
+
+    /// Watch is the one feature that sends screen content off this Mac, so
+    /// the privacy summary has to say so whenever it is on.
+    private var privacySummary: String {
+        let history = "Your screen history stays on this Mac."
+        guard savedMode.watchesPrompts else {
+            return "\(history) JustNow only goes online for updates."
+        }
+        let content = watchIncludesScreenshot ? "the text and a picture" : "the text"
+        let watch = "Watch sends \(content) of each approval prompt to your phone through \(watchNtfyServerName)."
+        return savedMode.keepsHistory
+            ? "\(history) \(watch) Otherwise JustNow only goes online for updates."
+            : "\(watch) Otherwise JustNow only goes online for updates."
+    }
+
+    private var savedMode: AppMode {
+        AppMode(keepsHistory: rewindEnabled, watchesPrompts: watchEnabled)
+    }
+
+    private var savedModeBinding: Binding<AppMode> {
+        Binding(
+            get: { savedMode },
+            set: { mode in
+                rewindEnabled = mode.keepsHistory
+                watchEnabled = mode.watchesPrompts
+            }
+        )
     }
 
     private var rewindSettingsTab: some View {
